@@ -83,8 +83,15 @@ func (t *TalkClient) SendAudioPacket(pkt *rtp.Packet) error {
 
 	packet := append(hdr.Encode(), audioPayload...)
 
+	if wp, ok := t.client.conn.(interface {
+		WritePacketWithTimeout([]byte, time.Duration) error
+	}); ok {
+		return wp.WritePacketWithTimeout(packet, time.Second)
+	}
+
 	_ = t.client.conn.SetWriteDeadline(time.Now().Add(1 * time.Second))
 	_, err := t.client.conn.Write(packet)
+	_ = t.client.conn.SetWriteDeadline(time.Time{})
 	return err
 }
 
