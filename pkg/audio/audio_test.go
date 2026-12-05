@@ -135,6 +135,29 @@ func TestTranscoder_SeamlessPacketBoundaryInterpolation(t *testing.T) {
 	assert.Equal(t, int16((int32(s0)+int32(s1))/2), mid, "first upsampled sample of packet 2 must interpolate smoothly from last sample of packet 1")
 }
 
+func TestG711TranscodeInto_EmptySliceNoPanic(t *testing.T) {
+	assert.NotPanics(t, func() {
+		TranscodePCMUToPCMAInto(nil, nil)
+		TranscodePCMUToPCMAInto([]byte{}, []byte{})
+		TranscodePCMAToPCMUInto(nil, nil)
+		TranscodePCMAToPCMUInto([]byte{}, []byte{})
+	})
+}
+
+func TestTranscoder_EmptyInputNoPanic(t *testing.T) {
+	tr := NewTranscoder(nil)
+	defer tr.Close()
+
+	assert.NotPanics(t, func() {
+		tr.appendResampledG711Locked(nil, &ulawToPCM)
+		tr.appendResampledG711Locked([]byte{}, &alawToPCM)
+		assert.NoError(t, tr.ProcessPCMU(nil))
+		assert.NoError(t, tr.ProcessPCMA([]byte{}))
+	})
+	assert.Empty(t, tr.pcmBuf)
+	assert.False(t, tr.hasPrev)
+}
+
 func BenchmarkG711TranscodeInto(b *testing.B) {
 	src := make([]byte, 160)
 	dst := make([]byte, 160)

@@ -56,6 +56,9 @@ func DecodePCMA(src []byte) []int16 {
 
 // TranscodePCMUToPCMAInto converts G.711 mu-law (PCMU) bytes into dst as G.711 A-law (PCMA) without allocating.
 func TranscodePCMUToPCMAInto(dst, src []byte) {
+	if len(src) == 0 {
+		return
+	}
 	_ = dst[len(src)-1]
 	for i, b := range src {
 		dst[i] = ulawToAlaw[b]
@@ -64,6 +67,9 @@ func TranscodePCMUToPCMAInto(dst, src []byte) {
 
 // TranscodePCMAToPCMUInto converts G.711 A-law (PCMA) bytes into dst as G.711 mu-law (PCMU) without allocating.
 func TranscodePCMAToPCMUInto(dst, src []byte) {
+	if len(src) == 0 {
+		return
+	}
 	_ = dst[len(src)-1]
 	for i, b := range src {
 		dst[i] = alawToUlaw[b]

@@ -106,6 +106,9 @@ func (t *Transcoder) ProcessPCMA(pcmaData []byte) error {
 // interpolated 16 kHz Little-Endian PCM samples directly into t.pcmBuf without heap allocations.
 // Remembering t.prevSample eliminates 50 Hz step discontinuities across 20 ms RTP packet boundaries.
 func (t *Transcoder) appendResampledG711Locked(g711Data []byte, table *[256]int16) {
+	if len(g711Data) == 0 {
+		return
+	}
 	needBytes := len(g711Data) * 4 // 2 output samples * 2 bytes per input byte
 	oldLen := len(t.pcmBuf)
 	if cap(t.pcmBuf)-oldLen < needBytes {
