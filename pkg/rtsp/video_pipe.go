@@ -309,6 +309,20 @@ func (p *videoPipe) dropGOP() {
 	p.keyUnitIDR = false
 }
 
+// trimToKeyUnit drops any cached trailing P-frames past the keyframe prefix while
+// keeping the key unit intact for hold-last-frame replay.
+func (p *videoPipe) trimToKeyUnit() {
+	if len(p.gop) <= p.keyUnitLen {
+		return
+	}
+	for _, pkt := range p.gop[p.keyUnitLen:] {
+		p.gopBytes -= len(pkt.Payload)
+	}
+	clear(p.gop[p.keyUnitLen:])
+	p.gop = p.gop[:p.keyUnitLen]
+	p.gopValid = false
+}
+
 // remember appends an outgoing packet to the GOP cache when instantStart,
 // post-codec-switch grace, or hold-last-frame requires it.
 func (p *videoPipe) remember(out *rtp.Packet, info pipePacketInfo, now time.Time) {
@@ -332,8 +346,9 @@ func (p *videoPipe) remember(out *rtp.Packet, info pipePacketInfo, now time.Time
 		return
 	}
 	if needKeyUnitOnly && p.keyUnitDone {
-		// Hold-last-frame only replays the key unit; skip trailing P-frames and mark
-		// the cache non-contiguous so only holdFrame uses it.
+		// Hold-last-frame only replays the key unit; drop any trailing P-frames cached
+		// during an expired post-codec-switch grace window and skip new P-frames.
+		p.trimToKeyUnit()
 		return
 	}
 
@@ -387,7 +402,16 @@ func (p *videoPipe) joinBurst(now time.Time) []*rtp.Packet {
 	p.codecSwitchAt = time.Time{}
 	p.joinBursts++
 	// A copy of the slice, so the caller does not depend on mu while it sends.
-	return append([]*rtp.Packet(nil), p.gop...)
+	burst := append([]*rtp.Packet(nil), p.gop...)
+	if !p.instantStart {
+		if p.holdMax > 0 {
+			p.trimToKeyUnit()
+		} else {
+			p.dropGOP()
+			p.gop = nil
+		}
+	}
+	return burst
 }
 
 // holdFrame returns a re-stamped copy of the last keyframe if the camera has

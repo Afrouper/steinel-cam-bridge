@@ -213,8 +213,6 @@ func TestVideoPipeH265_CodecSwitchDeliversInitialKeyframeWhenInstantStartDisable
 
 	// Subsequent second viewer with INSTANT_START=false must NOT receive joinBurst once the one-shot grace token was consumed.
 	beforeCalls := onPlayCalls.Load()
-
-	// Subsequent second viewer with INSTANT_START=false must NOT receive joinBurst once the one-shot grace token was consumed.
 	for _, p := range cam.pframe() {
 		st.WriteVideoPacket(p)
 	}
