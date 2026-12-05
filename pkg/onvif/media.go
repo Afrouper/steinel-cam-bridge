@@ -195,7 +195,7 @@ func (h *MediaHandler) Handle(action string, reqXML string, host string) (string
 	case "GetAudioEncoderConfigurations":
 		return h.getAudioEncoderConfigurations(), nil
 	case "GetAudioEncoderConfiguration":
-		return h.getAudioEncoderConfiguration(reqXML), nil
+		return h.getAudioEncoderConfiguration(reqXML)
 	case "SetAudioEncoderConfiguration":
 		return h.setAudioEncoderConfiguration(reqXML), nil
 	case "GetAudioOutputs":
@@ -241,7 +241,7 @@ func (h *MediaHandler) Handle(action string, reqXML string, host string) (string
 	case strings.Contains(action, "GetAudioEncoderConfigurations"):
 		return h.getAudioEncoderConfigurations(), nil
 	case strings.Contains(action, "GetAudioEncoderConfiguration"):
-		return h.getAudioEncoderConfiguration(reqXML), nil
+		return h.getAudioEncoderConfiguration(reqXML)
 	case strings.Contains(action, "SetAudioEncoderConfiguration"):
 		return h.setAudioEncoderConfiguration(reqXML), nil
 	case strings.Contains(action, "GetVideoSources"):

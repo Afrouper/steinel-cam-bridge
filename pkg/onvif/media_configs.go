@@ -162,7 +162,7 @@ func (h *MediaHandler) getAudioEncoderConfigurations() string {
 	return sb.String()
 }
 
-func (h *MediaHandler) getAudioEncoderConfiguration(reqXML string) string {
+func (h *MediaHandler) getAudioEncoderConfiguration(reqXML string) (string, error) {
 	configToken := extractXMLTag(reqXML, "ConfigurationToken")
 	channels := h.Channels()
 	chIndex := 1
@@ -185,10 +185,13 @@ func (h *MediaHandler) getAudioEncoderConfiguration(reqXML string) string {
 			}
 		}
 	}
+	if isAudioDisabled(codec) {
+		return "", fmt.Errorf("audio encoder configuration %q is unavailable because audio is disabled", configToken)
+	}
 	cfg := formatAudioEncoderConfigElement("Configuration", chIndex, codec)
 	return fmt.Sprintf(`<trt:GetAudioEncoderConfigurationResponse xmlns:trt="%s" xmlns:tt="%s">
 %s
-</trt:GetAudioEncoderConfigurationResponse>`, NS_TRT, NS_TT, cfg)
+</trt:GetAudioEncoderConfigurationResponse>`, NS_TRT, NS_TT, cfg), nil
 }
 
 func (h *MediaHandler) setAudioEncoderConfiguration(reqXML string) string {

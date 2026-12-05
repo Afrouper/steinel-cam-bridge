@@ -855,14 +855,13 @@ func (d *Driver) SetResolution(res string) error {
 
 	d.resolution = resNormalized
 	if d.eventBus != nil {
-		st := d.eventBus.GetStatus()
-		st.Resolution = resNormalized
-		d.eventBus.UpdateStatus(st)
+		d.eventBus.UpdateStatusFunc(func(st *events.DeviceStatus) {
+			st.Resolution = resNormalized
+		})
 	}
 
 	// 1. If SofiaStream is configured:
 	if d.sofiaStream != nil {
-		prevStreamType := d.sofiaStream.StreamType()
 		d.sofiaStream.SetStreamType(sofiaStreamType)
 		if prevStreamType != sofiaStreamType && d.rtspServer != nil {
 			if pr, ok := d.rtspServer.(interface{ ResetVideoParameters() }); ok {

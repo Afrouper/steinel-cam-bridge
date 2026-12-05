@@ -1207,4 +1207,10 @@ func TestMediaHandler_ScryptedAutoconfigureAndOSDs(t *testing.T) {
 	assertValidXML(t, osdsResp)
 	is.Contains(osdsResp, `<trt:OSDs token="OSD_1">`)
 	is.Contains(osdsResp, "<tt:Type>DateAndTime</tt:Type>")
+
+	// 7. GetAudioEncoderConfiguration returns an error when audio is disabled ("none")
+	mhNoAudio := NewMediaHandler(8554, "steinel", "none", 8000, nil, bus)
+	mhNoAudio.SetChannels([]CameraChannel{{Index: 1, Name: "L620", Path: "steinel", AudioCodec: "none", Resolution: "1080p", EventBus: bus}})
+	_, err = mhNoAudio.Handle("GetAudioEncoderConfiguration", `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><GetAudioEncoderConfiguration xmlns="http://www.onvif.org/ver10/media/wsdl"><ConfigurationToken>AudioEncoderConfig_1</ConfigurationToken></GetAudioEncoderConfiguration></s:Body></s:Envelope>`, "127.0.0.1:8000")
+	is.Error(err, "GetAudioEncoderConfiguration must fail when audio_codec is none")
 }

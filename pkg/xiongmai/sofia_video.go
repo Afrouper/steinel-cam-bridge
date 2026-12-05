@@ -342,10 +342,9 @@ func splitAnnexBNALUs(dst [][]byte, data []byte) ([][]byte, bool) {
 			break
 		}
 		end := next
-		for end > 0 && rem[end-1] == 0x00 {
+		if end > 0 && rem[end-1] == 0x00 {
 			// A single preceding 0x00 belongs to a 4-byte 00 00 00 01 start code.
 			end--
-			break
 		}
 		if end > 0 {
 			if len(out) >= maxAnnexBNALUsPerFrame {
