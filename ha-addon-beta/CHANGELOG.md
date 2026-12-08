@@ -2,6 +2,41 @@
 
 Alle wichtigen Änderungen für das **Steinel CAM Bridge Beta** Add-on werden hier dokumentiert.
 
+## 1.6.0-beta.5
+
+> **Hinweis:** Dieses Release fasst alle Neuerungen der Version 1.6.0 (Beta.1 bis Beta.5) zusammen.
+
+### 🚀 Highlights & Neuerungen (v1.6.0)
+
+#### 🆕 Neu in Beta.5
+- **Sofia-Stream-Recovery & Client-Kompatibilität (L 620 / XLED CAM 1)** (*@szoux*, #96):
+  - Automatische Wiederherstellung des nativen Sofia-Videostreams nach Socket-Abbrüchen (`OPMonitor Stop`, zweistufiger 15s-/30s-Watchdog, automatischer Port-554-Laufzeit-Fallback), Kaltstart-Warmup (`ResolveVideoCodec`/`PrepareDescribe`) für konsistente Codecs beim Erstkontakt, `Profile_Sub`-Schutz sowie ergänzte ONVIF-Operationen (`GetServiceCapabilities`, `GetOSDs`).
+- **Isolierter RTSP-Rückkanal & Zwei-Socket-OPTalk (L 620)** (*@szoux*, #97):
+  - Sitzungsbezogenes Interleaved-Channel-Tracking (`0-1`, `2-3`, `4-5`), Zwei-Socket-`OPTalk` (`MsgTalkClaimV2Req` 1434 + gechunkte `<=320`-Sample-PCMA-Frames 1432 inkl. 5s-Auto-Stop) und Lookup-basiertes G.711-Resampling (`-90 %` Heap).
+- **Durchgehende H.265-Video-Pipeline & Sofortstart** (*@szoux*, #98):
+  - Neues Paket `pkg/h265x` (RFC 7798) integriert H.265/HEVC gemeinsam mit H.264 in `videoPipe`: nahtlose SSRC/Sequenz-/Zeitstempel-Kontinuität, bedingter GOP-Cache (`instant_start` & Codec-Wechsel-Kulanz) sowie verlustfreie `>2s`-TCP-Pausen.
+- **Entkoppelter Sofia-Kontrollsocket (`controlDemux`)** (*@szoux*, #99):
+  - Ersetzt kurze Read-Timeouts und 150ms-Polling durch einen durchgehenden `io.ReadFull`-Background-Reader mit `Sequence`-/MsgID-Zuordnung sowie verzögerungsfreier Verarbeitung von `1582`-MCU-Telemetrie und `1500`-Bewegungsalarmen.
+- **Live-Keyframe-Snapshots (L 625 Vorschau) & Stabilitäts-Härtung** (*@Afrouper*):
+  - **HKSV-/ONVIF-Vorschau**: `SnapshotUri="true"` liefert echte Live-Keyframe-JPEGs (`LatestKeyframeAnnexB` + `FFmpegExtractor`) statt schwarzer 1×1-Platzhalter (Fallback auf Cache-Thumbnail bzw. `503 Retry-After: 2`, HTTP-Digest-Auth für `/api/sdcard/*`); schützt den L-620-Standby bei `>15s` Inaktivität.
+  - **Concurrency- & Protokoll-Hardening**: Deadlock-freies `Client.Close()`, 2s-Timeout für `OPMonitor Stop`, 1-MiB-Demux-Payload-Limit, erweiterte Sequenz-Synchronisation (`<=1000`), exaktes Legacy-Token-Routing (`Profile_Main`/`Sub`), atomare EventBus-Updates und robuster Backchannel-Drop im Interceptor.
+- **Abhängigkeiten** (*@dependabot[bot]*, #100, #101, #102):
+  - `github.com/pion/webrtc/v4` (`4.2.26` → `4.2.29`), `github.com/eclipse/paho.mqtt.golang` (`1.5.1` → `1.5.2`) und `golang.org/x/time` (`0.14.0` → `0.16.0`) aktualisiert.
+
+#### 📦 Bereits in Beta.1 bis Beta.4 enthalten
+- **Xiongmai L 620 / XLED CAM 1 Leuchtensteuerung, Sofia-Einstellungen & HEVC/AAC SD-Wiedergabe** (*@szoux*, #91, #92, Fixes #83)
+- **Sicherheits-, Concurrency- & Stabilitäts-Härtung** (*@Afrouper*, `beta.4`)
+- **L 625 Freeze-Schutz durch einmalige `get_device_info`-Abfrage pro Session** (*@Grossmeister-T*, #93)
+- **Xiongmai H.265 (HEVC) Live-Streaming & On-Demand-Standby** (*@szoux*, #89)
+- **L 625 Diagnose-Endpunkt (`debug_api`), RTSP-Kontinuität, Kamera-Einstellungen & Diagnose-Sensoren** (*@Grossmeister-T*, #84, #85, #86, #87, #88)
+- **Abhängigkeiten**: `github.com/pion/dtls/v3` von `3.1.15` auf `3.1.16` aktualisiert (*@dependabot[bot]*, #90).
+
+### 🙏 Mitwirkende in diesem Release-Zyklus
+
+- Ein herzliches Dankeschön an **@szoux** für die tiefgreifenden Verbesserungen rund um Xiongmai/L 620, Streaming-Recovery, H.265-Pipeline, OPTalk und `controlDemux` (PR #89, #91, #92, #96, #97, #98 und #99)!
+- Ein riesiger Dank an **@Grossmeister-T** für die kontinuierlichen L-625-Erweiterungen, RTSP-Optionen und den Freeze-Fix (PR #84, #85, #86, #87, #88 und #93)!
+- Ein herzliches Dankeschön an **@Afrouper** für Live-Keyframe-Snapshots sowie Concurrency- und Sicherheits-Härtung und an **@dependabot[bot]** für die Abhängigkeits-Updates (PR #90, #100, #101 und #102)!
+
 ## 1.6.0-beta.4
 
 > **Hinweis:** Dieses Release fasst alle Neuerungen der Version 1.6.0 (Beta.1 bis Beta.4) zusammen.
