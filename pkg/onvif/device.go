@@ -324,7 +324,7 @@ func (h *DeviceHandler) getServices(host string, reqXML ...string) string {
     <tds:Namespace>%s</tds:Namespace>
     <tds:XAddr>%s</tds:XAddr>
     <tds:Capabilities>
-      <trt:Capabilities SnapshotUri="false">
+      <trt:Capabilities SnapshotUri="true">
         <trt:ProfileCapabilities MaximumNumberOfProfiles="2"/>
         <trt:StreamingCapabilities RTPMulticast="false" RTP_TCP="true" RTP_RTSP_TCP="true"/>
       </trt:Capabilities>

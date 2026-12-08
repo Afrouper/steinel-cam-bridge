@@ -185,8 +185,11 @@ Die L 620 Firmware besitzt auf ihrem internen RTSP-Server (Port 554) bekannte Sp
 4. **Frame-Demuxing & Automatische H.264/H.265 Codec-Erkennung (`MsgMonitorData` 1412)**:
    - Die Kamera überträgt rohe Video-Chunks mit Sofia-Headern.
    - I-Frames beginnen mit Magic `00 00 01 FC` (16-Byte Record-Header), P-Frames mit `00 00 01 FD` (8-Byte Record-Header).
-   - Da bestimmte Firmware-Versionen (z. B. Steinel XLED CAM 1) auf dem nativen Sofia-Kanal H.265/HEVC liefern, obwohl `Simplify.Encode` `Compression: "H.264"` meldet, erkennt `SofiaStream` (`pkg/xiongmai/sofia_video.go`) auf jedem I-Frame anhand der Annex-B NAL-Header (sowie dem Xiongmai-Codec-Byte als Fallback) automatisch zwischen **H.264** und **H.265**.
-   - Die Bridge extrahiert die NAL-Units, aktualisiert die SDP-Parameter (`sprop-parameter-sets` bzw. `sprop-vps`/`sprop-sps`/`sprop-pps` mit defensivem `bytes.Clone`) und paketiert sie konform nach **RFC 6184** (`rtph264.Encoder`) bzw. **RFC 7798** (`rtph265.Encoder`) über das `videoPacketizer`-Interface direkt in den RTSP-Server.
+   - Da bestimmte Firmware-Versionen (z. B. Steinel XLED CAM 1) auf dem nativen Sofia-Kanal H.265/HEVC liefern, obwohl `Simplify.Encode` `Compression: "H.264"` meldet, erkennt `SofiaStream` (`pkg/xiongmai/sofia_demux.go` & `pkg/xiongmai/sofia_video.go`) auf jedem I-Frame anhand der Annex-B NAL-Header (sowie dem Xiongmai-Codec-Byte als Fallback) automatisch zwischen **H.264** und **H.265**.
+   - Die Bridge publiziert die SDP-Parameter (`sprop-parameter-sets` bzw. `sprop-vps`/`sprop-sps`/`sprop-pps` mit defensivem `bytes.Clone`) bereits vor `SetVideoCodec` in `rtsp.Stream` und paketiert die NAL-Units konform nach **RFC 6184** (`rtph264.Encoder`) bzw. **RFC 7798** (`rtph265.Encoder`) über das `videoPacketizer`-Interface direkt in den RTSP-Server.
+5. **Automatische Stream-Recovery & GOP-sicherer Watchdog (`pkg/xiongmai/sofia_stream.go`)**:
+   - Bricht der sekundäre Media-Socket ab (EOF, 5-s-Read-Timeout, DVRIP-Resync-Fehler), räumt `readLoop` den Zustand atomar auf, sendet `OPMonitor Stop` auf dem Kontrollsocket und ermöglicht `superviseOnDemandLoop` den sofortigen Wiederanlauf auch bei dauerhaft verbundenen 24/7-Clients (z. B. Frigate).
+   - Ein zweistufiger Watchdog prüft getrennt auf fehlende eingehende Video-Records (> 15 s, fängt Audio-/Metadaten-Only-Hänger ab, ohne lange GOPs zu stören) und ausbleibende Keyframes (> 30 s).
 
 ### 2. Ressourcenschonendes On-Demand Streaming
 Der Xiongmai SoC erhitzt sich bei dauerhaftem 24/7-Videostreaming stark, was zu WLAN-Abbrüchen führen kann.
@@ -194,7 +197,7 @@ Der Xiongmai SoC erhitzt sich bei dauerhaftem 24/7-Videostreaming stark, was zu 
 - **15s Standby-Cooldown**: Trennen alle Clients die Verbindung, bleibt der Stream für 15 Sekunden gepuffert (`defaultIdleGracePeriod`). Verbindet sich in dieser Zeit kein neuer Client, wird der Medien-Socket geschlossen und die Kamera in den Ruhemodus versetzt.
 
 ### 3. Fallback-Pfad: RTSP-Ingest (Port 554)
-Schlägt die Verbindung zu Sofia Port 34567 fehl (oder ist `ForceRTSPIngest` aktiv), schaltet die Bridge auf den internen RTSP-Server der Kamera um:
+Schlägt die Verbindung zu Sofia Port 34567 beim Start fehl, lehnt die Kamera `OPMonitor` zur Laufzeit dreimal in Folge ab oder ist `ForceRTSPIngest` aktiv, schaltet die Bridge automatisch auf den internen RTSP-Server der Kamera um:
 - **Kanonischer Pfad**: `rtsp://<ip>:554/user=admin_password=***_channel=1_stream=0.sdp`
 - **H.264/H.265-Track-Auswahl**: Bevorzugt H.264 aus dem Kamera-SDP; liefert die Kamera nur H.265 (HEVC), schaltet der Ingest den lokalen RTSP-Ausgang über `SetVideoCodec("h265")` um und übernimmt VPS/SPS/PPS aus dem SDP oder in-band aus eingehenden RTP-Paketen über `SetH265Parameters`.
 - **Zero-Packet Watchdog (5s)**: Schaltet sofort auf alternative URL-Pfade um, wenn nach `PLAY` keine RTP-Pakete eintreffen.
@@ -304,13 +307,19 @@ Die L 620 CAM speichert Videoaufnahmen als H.264- oder H.265/HEVC-Dateien (mit D
 - Führt bei bestehender Verbindung alle 15–20 Sekunden einen Keepalive-Heartbeat (`1006`) durch. Schlägt dieser fehl, wird der Socket ordnungsgemäß geschlossen und die Reconnect-Sequenz eingeleitet.
 - Nach erfolgreichem Reconnect werden automatisch `EnsureH264Encoding()`, `syncInitialState()` und der On-Demand Media-Check ausgeführt.
 
-### 2. Port 554 Dial Failure Short-Circuiting & Exponentieller Backoff
+### 2. Dedizierter Control-Socket-Demultiplexer (`client_demux.go`)
+- Ein einzelner Reader-Loop pro TCP-Kontrollverbindung liest vollständige 20-Byte-DVRIP-Header und Payloads über `io.ReadFull`, ganz ohne kurze 150-ms-/600-ms-Read-Deadlines. Abgebrochene Teil-Reads, die früher das 20-Byte-Framing des Kontrollsockets verschoben haben, treten damit nicht mehr auf.
+- Antworten werden anhand von `Header.Sequence` und erwartetem Antwort-`MsgID` dem wartenden Request zugeordnet (inkl. durch Sekundär-Sockets hochgezählter Session-Sequenznummern `Sequence >= req.seq` bei `OPMonitor`/`OPPlayBack`); verspätete Pakete abgelaufener Requests (`Sequence < req.seq` oder fremdes `MsgID`) verwirft der Demultiplexer, statt den nächsten Request zu verfälschen.
+- Spontane Kamera-Pushes (`MsgTransSerialData` 1582 und `MsgAlarmReq` 1500 inkl. `1501`-Quittung) verarbeitet der Reader sofort im Leerlauf und weckt wartende MCU-Abfragen ereignisgesteuert auf, ohne auf den nächsten 15-Sekunden-KeepAlive zu warten.
+- Ausgehende Socket-Writes laufen serialisiert über `writeMu`, während `pushMu` als eigenständiger Leaf-Lock Telemetrie- und Alarmzustand vom Request-Lock `c.mu` entkoppelt.
+
+### 3. Port 554 Dial Failure Short-Circuiting & Exponentieller Backoff
 - Erkennt TCP Dial-Fehler (`net.OpError` / `connection refused`) sofort beim ersten Kandidaten.
 - Bricht die sequentielle Prüfung aller 12 Kandidaten-URLs unmittelbar ab (`short-circuit`), anstatt für jeden Kandidaten Timeouts abzuwarten.
 - Nutzt für Neuversuche einen adaptiven exponentiellen Backoff (5s $\rightarrow$ 10s $\rightarrow$ 20s $\rightarrow$ 40s $\rightarrow$ 60s max).
 
-### 3. Passwort-Maskierung (CWE-312 Konformität)
+### 4. Passwort-Maskierung (CWE-312 Konformität)
 - Passwörter werden in Log-Ausgaben zu 100 % maskiert (`strings.Repeat("*", len(pwd))`). Es werden keinerlei Klartext-Zeichen preisgegeben.
 
-### 4. MQTT Initial-State Guarding
+### 5. MQTT Initial-State Guarding
 - Beim Verbindungsaufbau zu MQTT (`OnConnect`) wird der Gerätestatus nur dann publiziert, wenn er bereits durch echte Kamera-Telemetrie befüllt wurde (`LampMode > 0 || Lux >= 2 || Highlight > 0`). Dies verhindert falsche Dummy-Meldungen während des Bootvorgangs.

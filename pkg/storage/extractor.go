@@ -74,11 +74,20 @@ type VideoMuxer interface {
 	IsAvailable() bool
 }
 
+// LiveSnapshotExtractor renders a single JPEG image directly from an in-memory
+// Annex-B H.264 or H.265 keyframe access unit.
+type LiveSnapshotExtractor interface {
+	ExtractJPEGFromAnnexB(ctx context.Context, codec string, annexB []byte) ([]byte, error)
+	IsAvailable() bool
+}
+
 var (
-	_ FrameExtractor = (*FFmpegExtractor)(nil)
-	_ VideoMuxer     = (*FFmpegExtractor)(nil)
-	_ FrameExtractor = (*MockExtractor)(nil)
-	_ VideoMuxer     = (*MockExtractor)(nil)
+	_ FrameExtractor        = (*FFmpegExtractor)(nil)
+	_ VideoMuxer            = (*FFmpegExtractor)(nil)
+	_ LiveSnapshotExtractor = (*FFmpegExtractor)(nil)
+	_ FrameExtractor        = (*MockExtractor)(nil)
+	_ VideoMuxer            = (*MockExtractor)(nil)
+	_ LiveSnapshotExtractor = (*MockExtractor)(nil)
 )
 
 // FFmpegExtractor extracts frames and muxes containers using the standalone ffmpeg binary.
@@ -208,6 +217,52 @@ func (e *FFmpegExtractor) runExtraction(ctx context.Context, videoPath string, o
 
 	logger.Trace("Extractor", "📸 Extracted thumbnail for %s (Size: %d bytes)", filepath.Base(videoPath), stat.Size())
 	return nil
+}
+
+// ExtractJPEGFromAnnexB decodes an in-memory Annex-B H.264 or H.265 keyframe access unit
+// via ffmpeg stdin/stdout pipes and returns a 640px wide JPEG snapshot with zero disk I/O.
+func (e *FFmpegExtractor) ExtractJPEGFromAnnexB(ctx context.Context, codec string, annexB []byte) ([]byte, error) {
+	if !e.IsAvailable() {
+		return nil, ErrExtractorUnavailable
+	}
+	if len(annexB) == 0 {
+		return nil, ErrInvalidVideoFile
+	}
+
+	extractCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	inputFormat := "h264"
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "h265", "hevc":
+		inputFormat = "hevc"
+	}
+
+	cmd := exec.CommandContext(extractCtx, e.binaryPath,
+		"-y",
+		"-hide_banner",
+		"-loglevel", "error",
+		"-f", inputFormat,
+		"-i", "pipe:0",
+		"-frames:v", "1",
+		"-vf", "scale=640:-1",
+		"-q:v", "3",
+		"-f", "image2pipe",
+		"-vcodec", "mjpeg",
+		"pipe:1",
+	)
+	cmd.Stdin = bytes.NewReader(annexB)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("ffmpeg live snapshot (%s) failed: %w, stderr: %s", inputFormat, err, strings.TrimSpace(stderr.String()))
+	}
+	if stdout.Len() == 0 {
+		return nil, fmt.Errorf("ffmpeg live snapshot (%s) produced empty JPEG", inputFormat)
+	}
+	return stdout.Bytes(), nil
 }
 
 // MuxH264ToMP4 remuxes an elementary Annex-B H.264 stream into an MP4 container.
@@ -357,4 +412,18 @@ func (m *MockExtractor) MuxToMP4(ctx context.Context, inputPath, mp4Path string,
 // IsAvailable implements FrameExtractor and VideoMuxer for MockExtractor.
 func (m *MockExtractor) IsAvailable() bool {
 	return m.Available
+}
+
+// ExtractJPEGFromAnnexB implements LiveSnapshotExtractor for MockExtractor.
+func (m *MockExtractor) ExtractJPEGFromAnnexB(_ context.Context, _ string, annexB []byte) ([]byte, error) {
+	if !m.Available {
+		return nil, ErrExtractorUnavailable
+	}
+	if m.ExtractErr != nil {
+		return nil, m.ExtractErr
+	}
+	if len(annexB) == 0 {
+		return nil, ErrInvalidVideoFile
+	}
+	return append([]byte(nil), m.DummyData...), nil
 }

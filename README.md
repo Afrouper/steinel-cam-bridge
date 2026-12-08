@@ -35,8 +35,7 @@ an der Hardware.
   - **Profile G (Edge Storage)**: Bereitstellung standardisierter Search-, Replay- und Recording-Dienste zur Wiedergabe und
     Synchronisation von MicroSD-Aufnahmen in NVRs (z. B. Synology Surveillance Station).
   - **WS-Discovery (UDP 3702)**: Automatische Erkennung im lokalen Netzwerk.
-  - **Native Live-Snapshots**: NVRs und Clients (z. B. Scrypted Prebuffer, Home Assistant) generieren hochauflösende
-    Live-Standbilder direkt aus dem H.264-Videostream ohne Dummy-Platzhalter.
+  - **Native Live-Snapshots**: NVRs und Clients (z. B. Scrypted Prebuffer, Home Assistant) erhalten hochauflösende Live-Standbilder direkt aus dem H.264-/H.265-Keyframe-Stream ohne Dummy-Platzhalter.
 
 - **🔊 Volles 2-Way Audio (Gegensprechen) & Natives AAC-Audio**:
   - **Natives AAC-Audio (Standard)**: Automatisches Realtime-Transcoding des Kamera-Mikrofons (G.711u 8 kHz $\rightarrow$ AAC-LC 16 kHz).
@@ -88,17 +87,15 @@ an der Hardware.
     - **Nachlaufzeit (`number.duration`)**: Einschaltdauer des Hauptlichts nach Bewegung (`5`–`900 s`).
     - **PIR-Empfindlichkeit (`number.pir_sensitivity`)**: Reichweite / Sensitivität des Bewegungsmelders (`0`–`100 %`).
     - **Videoauflösung (`select.resolution`)**: Live-Umschaltung der Kameraauflösung (`1080p`, `720p`, `360p`).
-    - **Kamera-Einstellungen (nur L 625)**:
+    - **Kamera-Einstellungen (L 625 & L 620 / XLED CAM 1)**:
       - **Zeitstempel im Bild (`switch.osd_switch`)** und **Zeitstempel Position (`select.osd_position`)**: Einblendung aus oder in einer der vier Ecken.
       - **Lautsprecher Lautstärke (`number.volume`)**: `0`–`100 %`.
-      - **Kamera-Erkennung (`select.detect_mode`)**: `KI-Erkennung` oder `Aus` (ohne Erkennung schreibt die Kamera keine SD-Aufnahmen).
-      - **Erkennungsrahmen im Bild (`switch.draw_frame`)**: Blendet die von der Kamera ins Video gezeichneten Rahmen (rot = Person, grün = Bewegungsbereich) aus.
-      - **Personenerkennung Empfindlichkeit (`select.ai_person`)**: `Niedrig`, `Mittel`, `Hoch`.
+      - **Kamera-Erkennung (`select.detect_mode`)**: `KI-Erkennung` / Bewegungserkennung oder `Aus` (ohne Erkennung schreibt die Kamera keine SD-Aufnahmen).
       - **SD-Aufnahme (`select.record_mode`)**: `Keine Aufnahme`, `Bewegung durch Kamera`, `Kamera oder Bewegungsmelder`.
-      - **Licht bei Bildänderung (`switch.pixel_change`)**: Schaltet das Licht auch bei Änderungen im Kamerabild.
+      - **Zusätzlich nur L 625**: **Erkennungsrahmen (`switch.draw_frame`)**, **Personenerkennung (`select.ai_person`)** (`Niedrig`, `Mittel`, `Hoch`), **Licht bei Bildänderung (`switch.pixel_change`)**.
   - **🩺 Diagnose & Aktionen**:
     - **PIR-Status (`binary_sensor.pir_status`)**: Zeigt den Betriebszustand des PIR-Sensors an (`running`).
-    - **Kamera-Diagnose (nur L 625)**: WLAN-Signal (`sensor.wifi_signal`, %), SD-Karte frei / belegt / Größe (`sensor.sd_free`, `sensor.sd_used`, `sensor.sd_total`, GB), SD-Karte Status (`sensor.sd_status`), Firmware (`sensor.firmware`).
+    - **Kamera-Diagnose**: SD-Karte frei / belegt / Größe (`sensor.sd_free`, `sensor.sd_used`, `sensor.sd_total`, GB), SD-Karte Status (`sensor.sd_status`) und Firmware (`sensor.firmware`) für L 625 & L 620 / XLED CAM 1; zusätzlich WLAN-Signal (`sensor.wifi_signal`, %) bei L 625.
     - **Kamera-Firmware / Leuchten-Firmware (`update.firmware_update`, `update.mcu_update`)**: Zeigen installierte und von der Kamera gemeldete Version; die Installation ist nur möglich, wenn die Kamera selbst ein Update anbietet.
     - **Kamera neu starten (`button.reboot`)**: Kontrollierter Neustart des Kamera-SoC.
     - **Kamera-Session neu aufbauen (`button.reconnect`)**: Manueller Reconnect und Neuinitialisierung der Kamera-Verbindung.
@@ -325,7 +322,7 @@ Die Konfiguration erfolgt nach den Grundsätzen einer [12-Factor App](https://12
 
 | Umgebungsvariable | CLI-Flag | Standard | Beschreibung |
 |---|---|---|---|
-| `SDCARD_SYNC_INTERVAL` / `SYNC_INTERVAL` | `-sync-interval` *(oder `-sdcard-sync-interval`)* | `60` | Intervall in Sekunden für die Hintergrundabfrage neuer MicroSD-Aufnahmen (5–300 s) |
+| `SDCARD_SYNC_INTERVAL` / `SYNC_INTERVAL` | `-sync-interval` *(oder `-sdcard-sync-interval`)* | `120` | Intervall in Sekunden für die Hintergrundabfrage neuer MicroSD-Aufnahmen (0–300 s, `0` = zyklisches Polling deaktiviert) |
 | `SDCARD_DOWNLOAD_RATE_LIMIT_KBPS` | `-sdcard-rate-limit` | `400` | Rate-Limit in KB/s für Hintergrund-Downloads von der SD-Karte (schützt SoC und Live-Stream; 0 = ungedrosselt) |
 | `SDCARD_RECOVERY_TIMEOUT_MINUTES` | — | `45` | Timeout in Minuten zur automatischen Reinitialisierung bei hängenden SD-Karten-Downloads |
 | `CACHE_RECORDINGS` | `-cache-recordings` | `5` | Anzahl der lokal vorgehaltenen Aufnahmen (MP4-Videos und JPG-Thumbnails) |
@@ -433,7 +430,7 @@ log_level: "info"
 
 - **RTSP-Streaming (:8554)**: Jede Kamera wird unter ihrem konfigurierten Pfad bereitgestellt (z. B. `rtsp://<bridge-ip>:8554/steinel-haustuer` und `rtsp://<bridge-ip>:8554/steinel-garten`).
 - **ONVIF Mehrkanal (:8000)**: Die Bridge exportiert für jede Kamera einen eigenen VideoSource-Kanal und eigene Profile (`Profile_steinel-haustuer_Main`, `Profile_steinel-garten_Main`). In NVRs (wie Synology Surveillance Station oder Scrypted) können alle Kanäle über dieselbe IP/Port-Kombination hinzugefügt werden.
-- **REST-API & SD-Karten-Cache (:8000)**: REST-Endpunkte filtern Aufnahmen auf Wunsch über den Query-Parameter `?camera=<path>` (z. B. `/api/sdcard/events?camera=steinel-garten`).
+- **REST-API & SD-Karten-Cache (:8000)**: Alle Kamera-Endpunkte stehen pfadbasiert unter `/api/cameras/<pfad>/...` (`status`, `light`, `debug/command`, `sdcard/events`, `sdcard/events/<id>/thumbnail.jpg`, `video.mp4`) sowie abwärtskompatibel über `?camera=<pfad>` bereit (z. B. `/api/sdcard/events?camera=steinel-garten`). MQTT-Aufnahme-Events (`thumbnail_url`, `video_url`) nutzen automatisch das pfadbasierte Format.
 - **Home Assistant MQTT**: Jede Kamera wird automatisch als eigenständiges Gerät mit vollständigen Steuerungs-, Sensor- und Aufnahme-Entitäten registriert (`Steinel Haustür`, `Steinel Garten`) unter separaten Topics (`steinel/<DeviceID>/...`).
 
 ---

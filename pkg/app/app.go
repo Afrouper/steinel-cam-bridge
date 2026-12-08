@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -123,6 +124,10 @@ func New(cfg *config.Config, appVersion string) (*App, error) {
 	}
 
 	var extractor storage.FrameExtractor = storage.NewFFmpegExtractor("")
+	var liveSnapExt storage.LiveSnapshotExtractor
+	if lse, ok := extractor.(storage.LiveSnapshotExtractor); ok && lse.IsAvailable() {
+		liveSnapExt = lse
+	}
 	camInstances := make([]*cameraInstance, 0, numCameras)
 	onvifChannels := make([]onvif.CameraChannel, 0, numCameras)
 
@@ -315,17 +320,19 @@ func New(cfg *config.Config, appVersion string) (*App, error) {
 		if cfg.DebugAPI {
 			debugCommand = camBridgeMgr.DebugCommand
 		}
+		liveSnapFn := newLiveSnapshotFunc(camStream, liveSnapExt, isL620)
 		onvifChannels = append(onvifChannels, onvif.CameraChannel{
 			Index:             i + 1,
 			Name:              cam.Name,
 			Path:              cam.Path,
 			AudioCodec:        cam.AudioCodec,
 			Resolution:        cam.Resolution,
-			VideoCodecFunc:    camStream.VideoCodec,
+			VideoCodecFunc:    camStream.ResolveVideoCodec,
 			ChangeResFunc:     camBridgeMgr.SetResolution,
 			SetLampFunc:       camBridgeMgr.SetLampState,
 			SetSirenFunc:      camBridgeMgr.SetSiren,
 			RecordingProvider: getRecProvider,
+			LiveSnapshotFunc:  liveSnapFn,
 			EventBus:          camBus,
 			DebugCommandFunc:  debugCommand,
 		})
@@ -362,6 +369,9 @@ func New(cfg *config.Config, appVersion string) (*App, error) {
 		primaryInst.eventBus,
 	)
 	onvifServer.SetChannels(onvifChannels)
+	if len(onvifChannels) > 0 && onvifChannels[0].LiveSnapshotFunc != nil {
+		onvifServer.SetLiveSnapshotFunc(onvifChannels[0].LiveSnapshotFunc)
+	}
 	if cfg.DebugAPI {
 		logger.Warn("Config", "🧪 Diagnostic API enabled: POST /api/debug/command passes raw commands to the camera. Switch 'debug_api' off after use.")
 		if cfg.BridgeUser == "" || cfg.BridgePass == "" {
@@ -508,4 +518,46 @@ func getLocalBridgeIP(target string) string {
 		return localAddr.IP.String()
 	}
 	return "127.0.0.1"
+}
+
+type keyframeSource interface {
+	LatestKeyframeAnnexB() (codec string, annexB []byte, capturedAt time.Time, ok bool)
+	ActiveClients() int64
+}
+
+func newLiveSnapshotFunc(src keyframeSource, extractor storage.LiveSnapshotExtractor, isL620 bool) func(ctx context.Context) ([]byte, error) {
+	if src == nil || extractor == nil || !extractor.IsAvailable() {
+		return nil
+	}
+	var (
+		mu        sync.Mutex
+		lastKeyAt time.Time
+		lastJPEG  []byte
+	)
+	return func(ctx context.Context) ([]byte, error) {
+		codec, annexB, capturedAt, ok := src.LatestKeyframeAnnexB()
+		if !ok || len(annexB) == 0 {
+			return nil, storage.ErrFeatureDisabled
+		}
+		// On L 620, streaming stops after 15s idle; avoid serving an outdated keyframe
+		// from hours ago when no RTSP viewer is connected so SD-card thumbnails take over.
+		if isL620 && src.ActiveClients() == 0 && !capturedAt.IsZero() && time.Since(capturedAt) > 15*time.Second {
+			return nil, storage.ErrFeatureDisabled
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+
+		if !capturedAt.IsZero() && capturedAt.Equal(lastKeyAt) && len(lastJPEG) > 0 {
+			return bytes.Clone(lastJPEG), nil
+		}
+
+		jpegData, err := extractor.ExtractJPEGFromAnnexB(ctx, codec, annexB)
+		if err != nil || len(jpegData) == 0 {
+			return nil, err
+		}
+		lastKeyAt = capturedAt
+		lastJPEG = bytes.Clone(jpegData)
+		return jpegData, nil
+	}
 }

@@ -2,6 +2,80 @@
 
 Alle wichtigen Änderungen für das **Steinel CAM Bridge Beta** Add-on werden hier dokumentiert.
 
+## 1.6.0
+
+> **Hinweis:** Stable-Release **1.6.0** — fasst alle Neuerungen der Betas (`1.6.0-beta.1` bis `1.6.0-beta.6`) zusammen.
+
+### 🚀 Highlights & Neuerungen
+
+- **Xiongmai L 620 / XLED CAM 1 (H.265, Recovery, OPTalk & Einstellungen)** (*@szoux*):
+  - **H.265 (HEVC) End-to-End**: Automatische I-Frame-Erkennung, dynamische RTSP-/ONVIF-Umschaltung, `pkg/h265x`-Pipeline mit Sofortstart/GOP-Pufferung sowie HEVC- & Standard-AAC-Muxing für SD-Aufnahmen (`?audio=0` Opt-out).
+  - **Stabilität & Steuerung**: Sofia-Stream-Recovery mit `OPMonitor Stop`, entkoppelter `controlDemux`-Hintergrund-Reader, isolierter RTSP-Rückkanal mit Zwei-Socket-`OPTalk`, synchronisierte MCU-Leuchtenbefehle und angebundene Home-Assistant-Einstellungen/Diagnosen.
+- **L 625 CAM SC (Freeze-Schutz, Einstellungen & RTSP-Kontinuität)** (*@Grossmeister-T*):
+  - **Freeze-Schutz**: `get_device_info` wird nur noch einmal pro Session abgefragt (`device_info_interval_minutes`, Standard: `0`).
+  - **Stream-Kontinuität & Optionen**: Durchgehender RTSP-Stream über Session-Wechsel hinweg (`hold_last_frame_seconds`, `instant_start`), automatische Auflösungsprüfung und `audio_codec: none`.
+  - **Home Assistant & Diagnose**: Neue Entitäten (Zeitstempel, Lautstärke, Erkennung, Erkennungsrahmen, Personenerkennung, SD-Aufnahme, Licht bei Bildänderung, WLAN/SD/Firmware-Sensoren, `switch.lowlight_switch`, Updates & Neustart) sowie optionaler Diagnose-Endpunkt `POST /api/debug/command` (`debug_api`).
+- **Live-Snapshots, Multi-Kamera-API & Stabilitäts-Härtung** (*@Afrouper*):
+  - Echte Live-Keyframe-Snapshots für ONVIF `SnapshotUri`, pfadbasierte Kamera-REST-Routen (`/api/cameras/<pfad>/...`) inkl. angepasster MQTT-URLs sowie umfassende Concurrency-, Deadlock- und Sicherheits-Härtung.
+- **Abhängigkeiten** (*@dependabot[bot]*): Updates für `pion/dtls/v3`, `pion/webrtc/v4`, `paho.mqtt.golang` und `golang.org/x/time`.
+
+### 🙏 Danke an alle Mitwirkenden
+
+Vielen herzlichen Dank an **@szoux**, **@Grossmeister-T**, **@Afrouper** und **@dependabot[bot]** für die vielen Verbesserungen, Fixes und Tests in diesem Release!
+
+## 1.6.0-beta.6
+
+> **Hinweis:** Dieses Release fasst alle Neuerungen der Version 1.6.0 (Beta.1 bis Beta.6) zusammen.
+
+### 🚀 Highlights & Neuerungen (v1.6.0)
+
+#### 🆕 Neu in Beta.6
+- **Pfad-basiertes Multi-Kamera-Routing für REST-API & MQTT-URLs** (*@Afrouper*, Fixes #57):
+  - **Konsistente Kamera-Pfade**: Alle Kamera-REST-Endpunkte sind nun zusätzlich pfadbasiert unter `/api/cameras/<pfad>/...` erreichbar (`status`, `light`, `debug/command`, `sdcard/events`, `sdcard/events/<id>/thumbnail.jpg`, `video.mp4`). Die bisherigen Endpunkte (`/api/sdcard/events/...` und `?camera=<pfad>`) bleiben vollständig abwärtskompatibel erhalten.
+  - **⚠️ Change (MQTT-Payload-URLs)**: `thumbnail_url` und `video_url` in den MQTT-Events (`event/recording`, `recording/latest` / `sensor.letzte_sd_aufnahme`) verwenden ab dieser Version das pfadbasierte Format `/api/cameras/<pfad>/sdcard/events/...`. Damit wird im Multi-Kamera-Betrieb verhindert, dass Thumbnail- und Video-Abrufe der zweiten (oder weiteren) Kamera fälschlicherweise auf Kamera 1 geroutet werden (und dort z. B. bei der L 625 ein `HTTP 501 Thumbnail not supported on this model` auslösen).
+  - **Cache-Fallback für Legacy-URLs**: Aufrufe an `/api/sdcard/events/<id>/...` ohne `?camera=` prüfen bei Nichtfinden im Standard-Cache automatisch die lokalen Caches aller registrierten Kameras.
+
+#### 📦 Bereits in Beta.1 bis Beta.5 enthalten
+- **Sofia-Stream-Recovery, isolierter RTSP-Rückkanal, Zwei-Socket-OPTalk, H.265-Pipeline & `controlDemux` (L 620 / XLED CAM 1)** (*@szoux*, #89, #91, #92, #96, #97, #98, #99, Fixes #83)
+- **Live-Keyframe-Snapshots (L 625 Vorschau) & Concurrency-/Sicherheits-Härtung** (*@Afrouper*, `beta.4`–`beta.5`)
+- **L 625 Freeze-Schutz, Diagnose-Endpunkt (`debug_api`), RTSP-Kontinuität & Kamera-Einstellungen** (*@Grossmeister-T*, #84, #85, #86, #87, #88, #93)
+- **Abhängigkeiten** (*@dependabot[bot]*, #90, #100, #101, #102)
+
+## 1.6.0-beta.5
+
+> **Hinweis:** Dieses Release fasst alle Neuerungen der Version 1.6.0 (Beta.1 bis Beta.5) zusammen.
+
+### 🚀 Highlights & Neuerungen (v1.6.0)
+
+#### 🆕 Neu in Beta.5
+- **Sofia-Stream-Recovery & Client-Kompatibilität (L 620 / XLED CAM 1)** (*@szoux*, #96):
+  - Automatische Wiederherstellung des nativen Sofia-Videostreams nach Socket-Abbrüchen (`OPMonitor Stop`, zweistufiger 15s-/30s-Watchdog, automatischer Port-554-Laufzeit-Fallback), Kaltstart-Warmup (`ResolveVideoCodec`/`PrepareDescribe`) für konsistente Codecs beim Erstkontakt, `Profile_Sub`-Schutz sowie ergänzte ONVIF-Operationen (`GetServiceCapabilities`, `GetOSDs`).
+- **Isolierter RTSP-Rückkanal & Zwei-Socket-OPTalk (L 620)** (*@szoux*, #97):
+  - Sitzungsbezogenes Interleaved-Channel-Tracking (`0-1`, `2-3`, `4-5`), Zwei-Socket-`OPTalk` (`MsgTalkClaimV2Req` 1434 + gechunkte `<=320`-Sample-PCMA-Frames 1432 inkl. 5s-Auto-Stop) und Lookup-basiertes G.711-Resampling (`-90 %` Heap).
+- **Durchgehende H.265-Video-Pipeline & Sofortstart** (*@szoux*, #98):
+  - Neues Paket `pkg/h265x` (RFC 7798) integriert H.265/HEVC gemeinsam mit H.264 in `videoPipe`: nahtlose SSRC/Sequenz-/Zeitstempel-Kontinuität, bedingter GOP-Cache (`instant_start` & Codec-Wechsel-Kulanz) sowie verlustfreie `>2s`-TCP-Pausen.
+- **Entkoppelter Sofia-Kontrollsocket (`controlDemux`)** (*@szoux*, #99):
+  - Ersetzt kurze Read-Timeouts und 150ms-Polling durch einen durchgehenden `io.ReadFull`-Background-Reader mit `Sequence`-/MsgID-Zuordnung sowie verzögerungsfreier Verarbeitung von `1582`-MCU-Telemetrie und `1500`-Bewegungsalarmen.
+- **Live-Keyframe-Snapshots (L 625 Vorschau) & Stabilitäts-Härtung** (*@Afrouper*):
+  - **HKSV-/ONVIF-Vorschau**: `SnapshotUri="true"` liefert echte Live-Keyframe-JPEGs (`LatestKeyframeAnnexB` + `FFmpegExtractor`) statt schwarzer 1×1-Platzhalter (Fallback auf Cache-Thumbnail bzw. `503 Retry-After: 2`, HTTP-Digest-Auth für `/api/sdcard/*`); schützt den L-620-Standby bei `>15s` Inaktivität.
+  - **Concurrency- & Protokoll-Hardening**: Deadlock-freies `Client.Close()`, 2s-Timeout für `OPMonitor Stop`, 1-MiB-Demux-Payload-Limit, erweiterte Sequenz-Synchronisation (`<=1000`), exaktes Legacy-Token-Routing (`Profile_Main`/`Sub`), atomare EventBus-Updates und robuster Backchannel-Drop im Interceptor.
+- **Abhängigkeiten** (*@dependabot[bot]*, #100, #101, #102):
+  - `github.com/pion/webrtc/v4` (`4.2.26` → `4.2.29`), `github.com/eclipse/paho.mqtt.golang` (`1.5.1` → `1.5.2`) und `golang.org/x/time` (`0.14.0` → `0.16.0`) aktualisiert.
+
+#### 📦 Bereits in Beta.1 bis Beta.4 enthalten
+- **Xiongmai L 620 / XLED CAM 1 Leuchtensteuerung, Sofia-Einstellungen & HEVC/AAC SD-Wiedergabe** (*@szoux*, #91, #92, Fixes #83)
+- **Sicherheits-, Concurrency- & Stabilitäts-Härtung** (*@Afrouper*, `beta.4`)
+- **L 625 Freeze-Schutz durch einmalige `get_device_info`-Abfrage pro Session** (*@Grossmeister-T*, #93)
+- **Xiongmai H.265 (HEVC) Live-Streaming & On-Demand-Standby** (*@szoux*, #89)
+- **L 625 Diagnose-Endpunkt (`debug_api`), RTSP-Kontinuität, Kamera-Einstellungen & Diagnose-Sensoren** (*@Grossmeister-T*, #84, #85, #86, #87, #88)
+- **Abhängigkeiten**: `github.com/pion/dtls/v3` von `3.1.15` auf `3.1.16` aktualisiert (*@dependabot[bot]*, #90).
+
+### 🙏 Mitwirkende in diesem Release-Zyklus
+
+- Ein herzliches Dankeschön an **@szoux** für die tiefgreifenden Verbesserungen rund um Xiongmai/L 620, Streaming-Recovery, H.265-Pipeline, OPTalk und `controlDemux` (PR #89, #91, #92, #96, #97, #98 und #99)!
+- Ein riesiger Dank an **@Grossmeister-T** für die kontinuierlichen L-625-Erweiterungen, RTSP-Optionen und den Freeze-Fix (PR #84, #85, #86, #87, #88 und #93)!
+- Ein herzliches Dankeschön an **@Afrouper** für Live-Keyframe-Snapshots sowie Concurrency- und Sicherheits-Härtung und an **@dependabot[bot]** für die Abhängigkeits-Updates (PR #90, #100, #101 und #102)!
+
 ## 1.6.0-beta.4
 
 > **Hinweis:** Dieses Release fasst alle Neuerungen der Version 1.6.0 (Beta.1 bis Beta.4) zusammen.

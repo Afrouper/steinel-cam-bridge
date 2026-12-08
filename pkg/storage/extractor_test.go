@@ -265,3 +265,40 @@ func TestFFmpegExtractorMuxToMP4(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractJPEGFromAnnexB(t *testing.T) {
+	mock := NewMockExtractor()
+	got, err := mock.ExtractJPEGFromAnnexB(context.Background(), "h264", []byte{0x00, 0x00, 0x00, 0x01, 0x67})
+	require.NoError(t, err)
+	assert.Equal(t, mock.DummyData, got)
+
+	_, err = mock.ExtractJPEGFromAnnexB(context.Background(), "h264", nil)
+	assert.ErrorIs(t, err, ErrInvalidVideoFile)
+
+	mock.Available = false
+	_, err = mock.ExtractJPEGFromAnnexB(context.Background(), "h264", []byte{0x00, 0x00, 0x00, 0x01, 0x67})
+	assert.ErrorIs(t, err, ErrExtractorUnavailable)
+
+	extractor := NewFFmpegExtractor("")
+	if !extractor.IsAvailable() {
+		t.Skip("ffmpeg is not installed on this system")
+	}
+
+	tempDir := t.TempDir()
+	rawH264Path := filepath.Join(tempDir, "key.h264")
+	genCmd := exec.Command(extractor.binaryPath, "-y", "-f", "lavfi",
+		"-i", "testsrc=duration=0.2:size=640x360:rate=5",
+		"-c:v", "libx264", "-frames:v", "1", "-f", "h264", rawH264Path)
+	if out, err := genCmd.CombinedOutput(); err != nil {
+		t.Skipf("ffmpeg libx264 unavailable in test environment: %v (%s)", err, string(out))
+	}
+	annexB, err := os.ReadFile(rawH264Path)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	jpegBytes, err := extractor.ExtractJPEGFromAnnexB(ctx, "h264", annexB)
+	require.NoError(t, err)
+	require.Greater(t, len(jpegBytes), 100)
+	assert.Equal(t, []byte{0xFF, 0xD8, 0xFF}, jpegBytes[:3])
+}

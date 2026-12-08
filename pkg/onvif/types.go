@@ -1,6 +1,7 @@
 package onvif
 
 import (
+	"context"
 	"encoding/xml"
 
 	"github.com/Afrouper/steinel-cam-bridge/pkg/events"
@@ -64,18 +65,19 @@ const (
 
 // CameraChannel represents the configuration and callbacks for a single camera channel in ONVIF.
 type CameraChannel struct {
-	Index             int                              `json:"index"` // 1-based channel index (1, 2, ...)
-	Name              string                           `json:"name"`  // Friendly name, e.g. "Einfahrt"
-	Path              string                           `json:"path"`  // RTSP path slug, e.g. "einfahrt"
-	AudioCodec        string                           `json:"audio_codec"`
-	VideoCodec        string                           `json:"video_codec,omitempty"` // Active or static video codec ("h264" or "h265")
-	Resolution        string                           `json:"resolution"`
-	VideoCodecFunc    func() string                    `json:"-"` // Optional live video codec getter (e.g. rtsp.Stream.VideoCodec)
-	ChangeResFunc     func(res string) error           `json:"-"`
-	SetLampFunc       func(mode string) error          `json:"-"`
-	SetSirenFunc      func(on bool) error              `json:"-"`
-	RecordingProvider func() storage.RecordingProvider `json:"-"`
-	EventBus          *events.Bus                      `json:"-"`
+	Index             int                                       `json:"index"` // 1-based channel index (1, 2, ...)
+	Name              string                                    `json:"name"`  // Friendly name, e.g. "Einfahrt"
+	Path              string                                    `json:"path"`  // RTSP path slug, e.g. "einfahrt"
+	AudioCodec        string                                    `json:"audio_codec"`
+	VideoCodec        string                                    `json:"video_codec,omitempty"` // Active or static video codec ("h264" or "h265")
+	Resolution        string                                    `json:"resolution"`
+	VideoCodecFunc    func() string                             `json:"-"` // Optional live video codec getter (e.g. rtsp.Stream.VideoCodec)
+	ChangeResFunc     func(res string) error                    `json:"-"`
+	SetLampFunc       func(mode string) error                   `json:"-"`
+	SetSirenFunc      func(on bool) error                       `json:"-"`
+	RecordingProvider func() storage.RecordingProvider          `json:"-"`
+	LiveSnapshotFunc  func(ctx context.Context) ([]byte, error) `json:"-"`
+	EventBus          *events.Bus                               `json:"-"`
 	// DebugCommandFunc passes a raw diagnostic command to this camera. It is
 	// nil while the diagnostic API is switched off.
 	DebugCommandFunc DebugCommandFunc `json:"-"`

@@ -12,6 +12,8 @@ import (
 	"github.com/bluenviron/gortsplib/v4"
 	"github.com/bluenviron/gortsplib/v4/pkg/description"
 	"github.com/bluenviron/gortsplib/v4/pkg/format"
+	"github.com/bluenviron/gortsplib/v4/pkg/format/rtph264"
+	"github.com/bluenviron/gortsplib/v4/pkg/format/rtph265"
 	"github.com/bluenviron/gortsplib/v4/pkg/format/rtpmpeg4audio"
 	"github.com/bluenviron/mediacommon/pkg/codecs/mpeg4audio"
 	"github.com/pion/rtp"
@@ -38,31 +40,35 @@ var _ MediaStream = (*Server)(nil)
 
 // Stream encapsulates the media tracks, encoding and client state for a single camera RTSP stream.
 type Stream struct {
-	pathName                string
-	serverStream            *gortsplib.ServerStream
-	session                 *description.Session
-	videoFormat             *format.H264
-	h265Format              *format.H265
-	videoCodec              string // "h264" (default) or "h265"
-	gortspServer            *gortsplib.Server
-	audioCodec              string
-	audioFormat             format.Format
-	aacRTPEncoder           *rtpmpeg4audio.Encoder
-	backchannelFormat       *format.G711
-	videoMedia              *description.Media
-	audioMedia              *description.Media
-	backchannelMedia        *description.Media
-	audioBackchannelHandler AudioBackchannelHandler
-	onPlayHandler           OnPlayHandler
-	backchannelPacketCount  atomic.Uint64
-	activeClients           atomic.Int64
-	playingSessions         sync.Map // *gortsplib.ServerSession -> struct{}
-	backchannelMu           sync.Mutex
-	activeTalkSession       *gortsplib.ServerSession
-	lastTalkTime            time.Time
-	video                   *videoPipe
-	holdStop                chan struct{}
-	mu                      sync.RWMutex
+	pathName                  string
+	serverStream              *gortsplib.ServerStream
+	session                   *description.Session
+	videoFormat               *format.H264
+	h265Format                *format.H265
+	h264SPS, h264PPS          []byte
+	h265VPS, h265SPS, h265PPS []byte
+	videoCodec                string // "h264" (default) or "h265"
+	gortspServer              *gortsplib.Server
+	audioCodec                string
+	audioFormat               format.Format
+	aacRTPEncoder             *rtpmpeg4audio.Encoder
+	backchannelFormat         *format.G711
+	videoMedia                *description.Media
+	audioMedia                *description.Media
+	backchannelMedia          *description.Media
+	audioBackchannelHandler   AudioBackchannelHandler
+	onPlayHandler             OnPlayHandler
+	onDescribeHandler         OnDescribeHandler
+	backchannelPacketCount    atomic.Uint64
+	activeClients             atomic.Int64
+	playingSessions           sync.Map // *gortsplib.ServerSession -> struct{}
+	backchannelMu             sync.Mutex
+	audioMu                   sync.Mutex
+	activeTalkSession         *gortsplib.ServerSession
+	lastTalkTime              time.Time
+	video                     *videoPipe
+	holdStop                  chan struct{}
+	mu                        sync.RWMutex
 }
 
 // NewStream creates and configures a new Stream instance for a given path and audio codec.
@@ -243,9 +249,8 @@ func (st *Stream) runHoldLoop(stop <-chan struct{}) {
 			st.mu.RLock()
 			sStream := st.serverStream
 			vMedia := st.videoMedia
-			vCodec := st.videoCodec
 			st.mu.RUnlock()
-			if sStream == nil || vCodec != VideoCodecH264 {
+			if sStream == nil {
 				continue
 			}
 			st.video.mu.Lock()
@@ -320,11 +325,21 @@ func (st *Stream) SetVideoCodec(codec string) bool {
 	var vFormat format.Format
 	if codec == VideoCodecH265 {
 		st.videoFormat = nil
-		st.h265Format = &format.H265{PayloadTyp: 96}
+		st.h265Format = &format.H265{
+			PayloadTyp: 96,
+			VPS:        bytes.Clone(st.h265VPS),
+			SPS:        bytes.Clone(st.h265SPS),
+			PPS:        bytes.Clone(st.h265PPS),
+		}
 		vFormat = st.h265Format
 	} else {
 		st.h265Format = nil
-		st.videoFormat = &format.H264{PayloadTyp: 96, PacketizationMode: 1}
+		st.videoFormat = &format.H264{
+			PayloadTyp:        96,
+			PacketizationMode: 1,
+			SPS:               bytes.Clone(st.h264SPS),
+			PPS:               bytes.Clone(st.h264PPS),
+		}
 		vFormat = st.videoFormat
 	}
 	vMedia := &description.Media{
@@ -347,14 +362,10 @@ func (st *Stream) SetVideoCodec(codec string) bool {
 	if st.gortspServer != nil {
 		st.serverStream = gortsplib.NewServerStream(st.gortspServer, st.session)
 	}
-	st.mu.Unlock()
-
 	st.video.mu.Lock()
-	st.video.dropGOP()
-	st.video.haveSrc = false
-	st.video.holdActive = false
-	st.video.holdTimedOut = false
+	st.video.setCodec(codec, time.Now())
 	st.video.mu.Unlock()
+	st.mu.Unlock()
 
 	if oldStream != nil {
 		// Disconnects clients that negotiated the old codec; they reconnect with the new SDP.
@@ -365,16 +376,80 @@ func (st *Stream) SetVideoCodec(codec string) bool {
 }
 
 // SetH265Parameters updates the VPS, SPS and PPS of the H.265 video track (sprop-vps/sps/pps in the SDP).
-// Slices are defensively cloned because gortsplib.SafeSetParams retains caller slices without copying.
+// Slices are defensively cloned and cached so SetVideoCodec("h265") can announce them immediately.
 func (st *Stream) SetH265Parameters(vps, sps, pps []byte) {
 	if len(vps) == 0 || len(sps) == 0 || len(pps) == 0 {
 		return
 	}
+
 	st.mu.RLock()
-	f := st.h265Format
+	unchanged := bytes.Equal(st.h265VPS, vps) && bytes.Equal(st.h265SPS, sps) && bytes.Equal(st.h265PPS, pps)
 	st.mu.RUnlock()
+	if unchanged {
+		return
+	}
+
+	vpsCopy := bytes.Clone(vps)
+	spsCopy := bytes.Clone(sps)
+	ppsCopy := bytes.Clone(pps)
+
+	st.mu.Lock()
+	st.h265VPS = vpsCopy
+	st.h265SPS = spsCopy
+	st.h265PPS = ppsCopy
+	f := st.h265Format
+	st.mu.Unlock()
+
 	if f != nil {
-		f.SafeSetParams(bytes.Clone(vps), bytes.Clone(sps), bytes.Clone(pps))
+		f.SafeSetParams(bytes.Clone(vpsCopy), bytes.Clone(spsCopy), bytes.Clone(ppsCopy))
+	}
+}
+
+// ResetVideoParameters clears cached out-of-band SPS/PPS/VPS parameter sets when switching
+// between camera streams of different resolutions (e.g. Main 1080p <-> Extra1 360p) while idle,
+// so subsequent DESCRIBE responses do not advertise stale picture dimensions before the new stream starts.
+func (st *Stream) ResetVideoParameters() {
+	st.mu.Lock()
+	st.h264SPS, st.h264PPS = nil, nil
+	st.h265VPS, st.h265SPS, st.h265PPS = nil, nil, nil
+	f264 := st.videoFormat
+	f265 := st.h265Format
+	st.mu.Unlock()
+
+	if f264 != nil {
+		f264.SafeSetParams(nil, nil)
+	}
+	if f265 != nil {
+		f265.SafeSetParams(nil, nil, nil)
+	}
+}
+
+// HasVideoParameters reports whether out-of-band video parameter sets (SPS/PPS or VPS/SPS/PPS)
+// have already been learned for the currently active video codec.
+func (st *Stream) HasVideoParameters() bool {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	if st.videoCodec == VideoCodecH265 {
+		return len(st.h265VPS) > 0 && len(st.h265SPS) > 0 && len(st.h265PPS) > 0
+	}
+	return len(st.h264SPS) > 0 && len(st.h264PPS) > 0
+}
+
+// SetOnDescribeHandler registers a callback executed during RTSP DESCRIBE before reading
+// serverStream, allowing on-demand camera drivers to warm the stream and settle codec/SDP
+// parameters so single-shot players (such as VLC Desktop) never get disconnected on first play.
+func (st *Stream) SetOnDescribeHandler(handler OnDescribeHandler) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.onDescribeHandler = handler
+}
+
+func (st *Stream) runOnDescribe() {
+	st.mu.RLock()
+	handler := st.onDescribeHandler
+	st.mu.RUnlock()
+	if handler != nil {
+		handler()
 	}
 }
 
@@ -432,31 +507,39 @@ func (st *Stream) WriteVideoPacket(pkt *rtp.Packet) {
 	st.mu.RLock()
 	sStream := st.serverStream
 	vMedia := st.videoMedia
-	vFormat := st.videoFormat
 	vCodec := st.videoCodec
 	st.mu.RUnlock()
 
-	if sStream == nil {
-		return
-	}
-
-	// The H.264 continuity pipe inspects RFC 6184 headers; bypass it for H.265 tracks.
-	if vCodec == VideoCodecH265 {
-		pkt.PayloadType = 96
-		_ = sStream.WritePacketRTP(vMedia, pkt)
+	if sStream == nil || pkt == nil || vMedia == nil {
 		return
 	}
 
 	st.video.mu.Lock()
-	defer st.video.mu.Unlock()
 	out := st.video.ingest(pkt, time.Now())
+	var (
+		vps, sps, pps []byte
+		gotParams     bool
+	)
+	if out != nil {
+		if vCodec == VideoCodecH265 {
+			vps, sps, pps, gotParams = st.video.takeH265Params()
+		} else {
+			sps, pps, gotParams = st.video.takeParams()
+		}
+	}
+	st.video.mu.Unlock()
+
 	if out == nil {
 		return
 	}
-	if sps, pps, ok := st.video.takeParams(); ok && vFormat != nil {
-		// Advertise the parameter sets in the SDP so clients can set up their
-		// decoder before the first keyframe arrives.
-		vFormat.SafeSetParams(sps, pps)
+	if gotParams {
+		// Advertise the parameter sets in the SDP so clients (Scrypted, HomeKit,
+		// Home Assistant, VLC, Frigate) can initialize their H.264/H.265 decoder immediately.
+		if vCodec == VideoCodecH265 {
+			st.SetH265Parameters(vps, sps, pps)
+		} else {
+			st.SetH264Parameters(sps, pps)
+		}
 	}
 	_ = sStream.WritePacketRTP(vMedia, out)
 }
@@ -465,16 +548,15 @@ func (st *Stream) WriteVideoPacket(pkt *rtp.Packet) {
 // about to start playing, so it can show a picture without waiting for the
 // camera's next keyframe. It must be called from within the OnPlay callback:
 // gortsplib queues the packets and flushes them right after the PLAY response.
-func (st *Stream) sendJoinBurst(sess *gortsplib.ServerSession) {
+func (st *Stream) sendJoinBurst(sess *gortsplib.ServerSession) bool {
 	if tr := sess.SetuppedTransport(); tr == nil || *tr == gortsplib.TransportUDPMulticast {
-		return
+		return false
 	}
 	st.mu.RLock()
 	vMedia := st.videoMedia
-	vCodec := st.videoCodec
 	st.mu.RUnlock()
-	if vCodec != VideoCodecH264 || vMedia == nil {
-		return
+	if vMedia == nil {
+		return false
 	}
 
 	hasVideo := false
@@ -485,34 +567,37 @@ func (st *Stream) sendJoinBurst(sess *gortsplib.ServerSession) {
 		}
 	}
 	if !hasVideo {
-		return
+		return false
 	}
 
 	st.video.mu.Lock()
 	burst := st.video.joinBurst(time.Now())
 	st.video.mu.Unlock()
 	if len(burst) == 0 {
-		return
+		return false
 	}
 	for _, pkt := range burst {
 		_ = sess.WritePacketRTP(vMedia, pkt)
 	}
 	logger.Debug("RTSP", "⚡ Instant start: sent %d cached packets to new client on '%s'", len(burst), st.pathName)
+	return true
 }
 
 // WriteAACFrame encodes and writes an AAC frame to all clients connected to this stream.
 func (st *Stream) WriteAACFrame(au []byte, pts time.Duration) {
-	st.mu.Lock()
+	st.mu.RLock()
 	sStream := st.serverStream
 	aMedia := st.audioMedia
 	enc := st.aacRTPEncoder
-	st.mu.Unlock()
+	st.mu.RUnlock()
 
 	if sStream == nil || enc == nil || len(au) == 0 || aMedia == nil {
 		return
 	}
 
+	st.audioMu.Lock()
 	pkts, err := enc.Encode([][]byte{au})
+	st.audioMu.Unlock()
 	if err != nil {
 		return
 	}
@@ -524,45 +609,71 @@ func (st *Stream) WriteAACFrame(au []byte, pts time.Duration) {
 	}
 }
 
-// WriteAudioPacket forwards a PCMU RTP packet to all clients connected to this stream.
+// WriteAudioPacket forwards an audio RTP packet (PCMU or AAC) to all clients connected to this stream.
 func (st *Stream) WriteAudioPacket(pkt *rtp.Packet) {
+	if pkt == nil {
+		return
+	}
 	st.mu.RLock()
 	sStream := st.serverStream
 	aMedia := st.audioMedia
+	aCodec := st.audioCodec
 	st.mu.RUnlock()
 
 	if sStream == nil || aMedia == nil {
 		return
 	}
-	pkt.PayloadType = 0
-	_ = sStream.WritePacketRTP(aMedia, pkt)
+	cp := *pkt
+	if aCodec == "pcmu" {
+		cp.PayloadType = 0
+	} else {
+		cp.PayloadType = 97
+	}
+	_ = sStream.WritePacketRTP(aMedia, &cp)
 }
 
 // SetH264Parameters dynamically updates the SPS and PPS parameter sets for the H.264 video track.
 // Subsequent RTSP DESCRIBE requests return sprop-parameter-sets and profile-level-id in the SDP.
-// Slices are defensively cloned because gortsplib.SafeSetParams retains caller slices without copying.
+// Slices are defensively cloned and cached so SetVideoCodec("h264") can announce them immediately.
 func (st *Stream) SetH264Parameters(sps, pps []byte) {
 	if len(sps) == 0 || len(pps) == 0 {
 		return
 	}
+
 	st.mu.RLock()
-	f := st.videoFormat
+	unchanged := bytes.Equal(st.h264SPS, sps) && bytes.Equal(st.h264PPS, pps)
 	st.mu.RUnlock()
+	if unchanged {
+		return
+	}
+
+	spsCopy := bytes.Clone(sps)
+	ppsCopy := bytes.Clone(pps)
+
+	st.mu.Lock()
+	st.h264SPS = spsCopy
+	st.h264PPS = ppsCopy
+	f := st.videoFormat
+	st.mu.Unlock()
+
 	if f != nil {
-		f.SafeSetParams(bytes.Clone(sps), bytes.Clone(pps))
+		f.SafeSetParams(bytes.Clone(spsCopy), bytes.Clone(ppsCopy))
 	}
 }
 
 // handlePlay tracks an active client session and triggers the OnPlay callback.
 func (st *Stream) handlePlay(path string, sess *gortsplib.ServerSession) {
 	if sess != nil {
-		if _, loaded := st.playingSessions.LoadOrStore(sess, struct{}{}); !loaded {
-			count := st.activeClients.Add(1)
-			logger.Debug("RTSP", "▶️ Client connected and playing stream (%s, active clients: %d)", path, count)
-			if count == 1 {
-				logger.Info("RTSP", "▶️ Stream active (client connected: %s)", path)
-			}
-			st.sendJoinBurst(sess)
+		if _, loaded := st.playingSessions.LoadOrStore(sess, struct{}{}); loaded {
+			return
+		}
+		count := st.activeClients.Add(1)
+		logger.Debug("RTSP", "▶️ Client connected and playing stream (%s, active clients: %d)", path, count)
+		if count == 1 {
+			logger.Info("RTSP", "▶️ Stream active (client connected: %s)", path)
+		}
+		if st.sendJoinBurst(sess) {
+			return
 		}
 	}
 
@@ -614,4 +725,131 @@ func (st *Stream) handleBackchannelPacket(medi *description.Media, pkt *rtp.Pack
 			_ = handler(pkt)
 		}
 	}
+}
+
+// ResolveVideoCodec warms on-demand camera streams once when out-of-band video
+// parameters have not yet been learned (for example when Scrypted queries ONVIF
+// GetProfiles on cold boot before opening RTSP) and returns the active codec ("h264" or "h265").
+func (st *Stream) ResolveVideoCodec() string {
+	if !st.HasVideoParameters() {
+		st.runOnDescribe()
+	}
+	return st.VideoCodec()
+}
+
+// LatestKeyframeAnnexB decodes the most recently received keyframe access unit
+// into an Annex-B elementary stream (prefixed with parameter sets when known)
+// so snapshot callers can render a live JPEG without disturbing active viewers.
+func (st *Stream) LatestKeyframeAnnexB() (codec string, annexB []byte, capturedAt time.Time, ok bool) {
+	st.mu.RLock()
+	vpsFallback := bytes.Clone(st.h265VPS)
+	spsFallback := bytes.Clone(st.h264SPS)
+	ppsFallback := bytes.Clone(st.h264PPS)
+	if st.videoCodec == VideoCodecH265 {
+		spsFallback = bytes.Clone(st.h265SPS)
+		ppsFallback = bytes.Clone(st.h265PPS)
+	}
+	st.mu.RUnlock()
+
+	st.video.mu.Lock()
+	codec = st.video.codec
+	capturedAt = st.video.snapAt
+	pkts := append([]*rtp.Packet(nil), st.video.snapPkts...)
+	vps := bytes.Clone(st.video.vps)
+	sps := bytes.Clone(st.video.sps)
+	pps := bytes.Clone(st.video.pps)
+	st.video.mu.Unlock()
+
+	if len(pkts) == 0 {
+		return "", nil, time.Time{}, false
+	}
+	if len(vps) == 0 {
+		vps = vpsFallback
+	}
+	if len(sps) == 0 {
+		sps = spsFallback
+	}
+	if len(pps) == 0 {
+		pps = ppsFallback
+	}
+
+	var out bytes.Buffer
+	writeNALU := func(nalu []byte) {
+		if len(nalu) == 0 {
+			return
+		}
+		out.Write([]byte{0x00, 0x00, 0x00, 0x01})
+		out.Write(nalu)
+	}
+
+	if codec == VideoCodecH265 {
+		dec := &rtph265.Decoder{}
+		if err := dec.Init(); err != nil {
+			return "", nil, time.Time{}, false
+		}
+		hasParams := len(vps) > 0 && len(sps) > 0 && len(pps) > 0
+		if hasParams {
+			writeNALU(vps)
+			writeNALU(sps)
+			writeNALU(pps)
+		}
+		wroteSlice := false
+		for _, pkt := range pkts {
+			nalus, err := dec.Decode(pkt)
+			if err != nil {
+				continue
+			}
+			for _, nalu := range nalus {
+				if len(nalu) < 2 {
+					continue
+				}
+				typ := (nalu[0] >> 1) & 0x3F
+				if hasParams && (typ == 32 || typ == 33 || typ == 34) {
+					continue
+				}
+				if typ <= 31 {
+					wroteSlice = true
+				}
+				writeNALU(nalu)
+			}
+		}
+		if !wroteSlice {
+			return "", nil, time.Time{}, false
+		}
+		return VideoCodecH265, out.Bytes(), capturedAt, true
+	}
+
+	dec := &rtph264.Decoder{PacketizationMode: 1}
+	if err := dec.Init(); err != nil {
+		return "", nil, time.Time{}, false
+	}
+	hasParams := len(sps) > 0 && len(pps) > 0
+	if hasParams {
+		writeNALU(sps)
+		writeNALU(pps)
+	}
+	wroteSlice := false
+	for _, pkt := range pkts {
+		nalus, err := dec.Decode(pkt)
+		if err != nil {
+			continue
+		}
+		for _, nalu := range nalus {
+			if len(nalu) == 0 {
+				continue
+			}
+			typ := nalu[0] & 0x1F
+			if hasParams && (typ == 7 || typ == 8) {
+				continue
+			}
+			if typ >= 1 && typ <= 5 {
+				wroteSlice = true
+			}
+			writeNALU(nalu)
+		}
+	}
+	if !wroteSlice {
+		return "", nil, time.Time{}, false
+	}
+	return VideoCodecH264, out.Bytes(), capturedAt, true
 }

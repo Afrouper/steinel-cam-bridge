@@ -18,6 +18,7 @@ import (
 
 type AudioBackchannelHandler func(pkt *rtp.Packet) error
 type OnPlayHandler func()
+type OnDescribeHandler func()
 
 // Server manages the RTSP server, authentication, and multiple camera streams.
 type Server struct {
@@ -183,8 +184,7 @@ func (s *Server) findStreamForPath(reqPath string) *Stream {
 	}
 
 	// 2. Base segment match (e.g. "einfahrt/main", "einfahrt/trackID=0")
-	parts := strings.Split(reqPath, "/")
-	basePath := parts[0]
+	basePath, _, _ := strings.Cut(reqPath, "/")
 	if st, ok := s.streams[basePath]; ok {
 		return st
 	}
@@ -286,6 +286,18 @@ func (s *Server) handleBackchannelPacket(medi *description.Media, pkt *rtp.Packe
 	}
 }
 
+func (s *Server) hasAuthenticatedSession() bool {
+	found := false
+	s.sessionStreams.Range(func(k, _ any) bool {
+		if sess, ok := k.(*gortsplib.ServerSession); ok && sess.UserData() == true {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
 func (s *Server) readUDPBackchannelLoop(conn *net.UDPConn) {
 	buf := make([]byte, 2048)
 	for {
@@ -294,11 +306,6 @@ func (s *Server) readUDPBackchannelLoop(conn *net.UDPConn) {
 			return
 		}
 		if n < 12 { // Minimum valid RTP header length
-			continue
-		}
-
-		pkt := &rtp.Packet{}
-		if err := pkt.Unmarshal(buf[:n]); err != nil {
 			continue
 		}
 
@@ -315,13 +322,24 @@ func (s *Server) readUDPBackchannelLoop(conn *net.UDPConn) {
 			st.backchannelMu.Unlock()
 		}
 		if targetStream == nil {
+			if s.authUser != "" && !s.hasAuthenticatedSession() {
+				s.streamsMu.RUnlock()
+				continue
+			}
 			targetStream = s.primaryStream
 		}
 		s.streamsMu.RUnlock()
 
-		if targetStream != nil {
-			targetStream.handleBackchannelPacket(nil, pkt, "UDP", nil)
+		if targetStream == nil {
+			continue
 		}
+
+		rawCopy := append([]byte(nil), buf[:n]...)
+		pkt := &rtp.Packet{}
+		if err := pkt.Unmarshal(rawCopy); err != nil {
+			continue
+		}
+		targetStream.handleBackchannelPacket(nil, pkt, "UDP", nil)
 	}
 }
 
@@ -393,10 +411,17 @@ func (s *Server) OnDescribe(ctx *gortsplib.ServerHandlerOnDescribeCtx) (*base.Re
 			StatusCode: base.StatusNotFound,
 		}, nil, nil
 	}
+	st.runOnDescribe()
 
 	st.mu.RLock()
 	sStream := st.serverStream
 	st.mu.RUnlock()
+
+	if ctx.Conn != nil {
+		if ic, ok := ctx.Conn.NetConn().(*interceptingConn); ok {
+			ic.setDescribedStream(sStream)
+		}
+	}
 
 	return &base.Response{
 		StatusCode: base.StatusOK,
@@ -416,13 +441,49 @@ func (s *Server) OnSetup(ctx *gortsplib.ServerHandlerOnSetupCtx) (*base.Response
 		}, nil, nil
 	}
 
+	st.mu.RLock()
+	sStream := st.serverStream
+	sessDesc := st.session
+	bcMedia := st.backchannelMedia
+	st.mu.RUnlock()
+
+	if ctx.Conn != nil {
+		if ic, ok := ctx.Conn.NetConn().(*interceptingConn); ok {
+			if ctx.Session != nil && ctx.Session.State() == gortsplib.ServerSessionStateInitial {
+				if descStream := ic.describedStream(); descStream != nil && descStream != sStream {
+					ic.setDescribedStream(nil)
+					logger.Debug("RTSP", "🔁 Stream '%s' codec changed between DESCRIBE and SETUP; rejecting stale SETUP so client re-describes", st.pathName)
+					return &base.Response{
+						StatusCode: base.StatusSessionNotFound,
+					}, nil, nil
+				}
+			}
+
+			ic.bindSession(st, ctx.Session)
+			if ctx.Transport == gortsplib.TransportTCP && ctx.Request != nil {
+				bcIdx := -1
+				if bcMedia != nil && sessDesc != nil {
+					for i, m := range sessDesc.Medias {
+						if m == bcMedia {
+							bcIdx = i
+							break
+						}
+					}
+				}
+				isBackchannel := false
+				if bcIdx >= 0 {
+					if trackID, ok := extractSetupTrackID(ctx.Request.URL); ok && trackID == bcIdx {
+						isBackchannel = true
+					}
+				}
+				ic.recordTrackSetup(ctx.Request.Header["Transport"], isBackchannel)
+			}
+		}
+	}
+
 	if ctx.Session != nil {
 		s.sessionStreams.Store(ctx.Session, st)
 	}
-
-	st.mu.RLock()
-	sStream := st.serverStream
-	st.mu.RUnlock()
 
 	return &base.Response{
 		StatusCode: base.StatusOK,
@@ -447,6 +508,11 @@ func (s *Server) OnPlay(ctx *gortsplib.ServerHandlerOnPlayCtx) (*base.Response, 
 	if targetStream != nil {
 		if ctx.Session != nil {
 			s.sessionStreams.Store(ctx.Session, targetStream)
+		}
+		if ctx.Conn != nil {
+			if ic, ok := ctx.Conn.NetConn().(*interceptingConn); ok {
+				ic.bindSession(targetStream, ctx.Session)
+			}
 		}
 		targetStream.handlePlay(ctx.Path, ctx.Session)
 	}
@@ -634,4 +700,34 @@ func (s *Server) VideoSize() (width int, height int, since time.Time) {
 		return s.primaryStream.VideoSize()
 	}
 	return 0, 0, time.Time{}
+}
+
+// ResetVideoParameters clears cached out-of-band SPS/PPS/VPS parameter sets on the primary stream.
+func (s *Server) ResetVideoParameters() {
+	if s.primaryStream != nil {
+		s.primaryStream.ResetVideoParameters()
+	}
+}
+
+// HasVideoParameters reports whether the primary stream already has out-of-band video SDP parameters.
+func (s *Server) HasVideoParameters() bool {
+	if s.primaryStream != nil {
+		return s.primaryStream.HasVideoParameters()
+	}
+	return false
+}
+
+// SetOnDescribeHandler registers a callback executed on the primary stream before DESCRIBE reads its SDP.
+func (s *Server) SetOnDescribeHandler(handler OnDescribeHandler) {
+	if s.primaryStream != nil {
+		s.primaryStream.SetOnDescribeHandler(handler)
+	}
+}
+
+// ResolveVideoCodec warms the primary stream if needed and returns its active video codec ("h264" or "h265").
+func (s *Server) ResolveVideoCodec() string {
+	if s.primaryStream != nil {
+		return s.primaryStream.ResolveVideoCodec()
+	}
+	return VideoCodecH264
 }

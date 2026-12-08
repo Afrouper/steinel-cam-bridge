@@ -38,6 +38,7 @@ type Server struct {
 	recordingHandler  *RecordingHandler
 	discovery         *DiscoveryServer
 	recordingProvider func() storage.RecordingProvider
+	liveSnapshotFunc  func(ctx context.Context) ([]byte, error)
 	debugCommand      DebugCommandFunc
 
 	channelsMu sync.RWMutex
@@ -122,6 +123,7 @@ func NewServer(
 	mux.HandleFunc("/onvif/replay_service", s.handleSOAP)
 	mux.HandleFunc("/onvif/recording_service", s.handleSOAP)
 	mux.HandleFunc("/api/cameras", s.withBasicAuth(s.handleAPICameras))
+	mux.HandleFunc("/api/cameras/", s.withBasicAuth(s.handleAPICameraSubroute))
 	mux.HandleFunc("/api/status", s.withBasicAuth(s.handleAPIStatus))
 	mux.HandleFunc("/api/light", s.withBasicAuth(s.handleAPILight))
 	mux.HandleFunc("/api/debug/command", s.withBasicAuth(s.handleAPIDebugCommand))
@@ -206,6 +208,14 @@ func (s *Server) RecordingProvider() storage.RecordingProvider {
 		return nil
 	}
 	return s.recordingProvider()
+}
+
+// SetLiveSnapshotFunc registers the primary live JPEG snapshot generator for
+// GET /api/sdcard/events/latest/snapshot.jpg.
+func (s *Server) SetLiveSnapshotFunc(fn func(ctx context.Context) ([]byte, error)) {
+	s.channelsMu.Lock()
+	defer s.channelsMu.Unlock()
+	s.liveSnapshotFunc = fn
 }
 
 // HTTPHandler returns the underlying HTTP handler for testing and inspection.

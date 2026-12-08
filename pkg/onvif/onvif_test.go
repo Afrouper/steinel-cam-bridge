@@ -797,24 +797,22 @@ func TestONVIF_SnapshotLatestFallback(t *testing.T) {
 		},
 	}
 
-	// 1. When no recordings exist, requesting latest snapshot.jpg must return 200 OK with fallback JPEG
+	// 1. When neither live keyframe nor cached recordings exist, requesting latest snapshot.jpg
+	// must return 503 Service Unavailable (not a black placeholder JPEG with 200 OK).
 	req := httptest.NewRequest("GET", "/api/sdcard/events/latest/snapshot.jpg", nil)
 	w := httptest.NewRecorder()
 	srv.handleAPISDCardItem(w, req)
 
 	resp := w.Result()
-	body, _ := io.ReadAll(resp.Body)
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
-	assert.Equal(t, "image/jpeg", resp.Header.Get("Content-Type"))
-	assert.Equal(t, fallbackSnapshotJPEG, body)
+	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+	assert.Equal(t, "2", resp.Header.Get("Retry-After"))
 
-	// 2. Add a recording with a thumbnail to the cache
+	// 2. Add a recording with a thumbnail to the cache -> serves cached thumbnail with no-cache
 	now := time.Now().UTC()
 	item := storage.RecordingItem{ID: "event_999", StartTime: now}
 	_, err := cache.Add(context.Background(), item, bytes.NewReader([]byte("video-content-999")))
 	require.NoError(t, err)
 
-	// Now requesting latest snapshot.jpg must return the real thumbnail from the cache
 	w2 := httptest.NewRecorder()
 	srv.handleAPISDCardItem(w2, req)
 
@@ -822,8 +820,88 @@ func TestONVIF_SnapshotLatestFallback(t *testing.T) {
 	body2, _ := io.ReadAll(resp2.Body)
 	assert.Equal(t, http.StatusOK, resp2.StatusCode)
 	assert.Equal(t, "image/jpeg", resp2.Header.Get("Content-Type"))
-	assert.NotEmpty(t, body2)
-	assert.NotEqual(t, fallbackSnapshotJPEG, body2)
+	assert.Equal(t, "no-cache, no-store, must-revalidate", resp2.Header.Get("Cache-Control"))
+	assert.Equal(t, mockExt.DummyData, body2)
+
+	// 3. When a live snapshot is available, it takes precedence over the SD-card cache
+	liveJPEG := []byte{0xFF, 0xD8, 0xFF, 0xE0, 'L', 'I', 'V', 'E', 0xFF, 0xD9}
+	srv.SetLiveSnapshotFunc(func(context.Context) ([]byte, error) {
+		return liveJPEG, nil
+	})
+	w3 := httptest.NewRecorder()
+	srv.handleAPISDCardItem(w3, req)
+
+	resp3 := w3.Result()
+	body3, _ := io.ReadAll(resp3.Body)
+	assert.Equal(t, http.StatusOK, resp3.StatusCode)
+	assert.Equal(t, "image/jpeg", resp3.Header.Get("Content-Type"))
+	assert.Equal(t, "no-cache, no-store, must-revalidate", resp3.Header.Get("Cache-Control"))
+	assert.Equal(t, liveJPEG, body3)
+}
+
+func TestONVIF_GetServicesAdvertisesSnapshotUriTrueAndRestAcceptsDigestAuth(t *testing.T) {
+	srv := NewServer(
+		8000, 8554, "einfahrt", "aac",
+		"dev-1", "prod-1", "L 625 CAM SC", "00:0C:43:00:01:02",
+		"bridgeuser", "bridgepass",
+		nil, nil, nil, nil, nil, events.NewBus(),
+	)
+	srv.SetChannels([]CameraChannel{
+		{
+			Index:      1,
+			Name:       "Einfahrt",
+			Path:       "einfahrt",
+			AudioCodec: "aac",
+			LiveSnapshotFunc: func(context.Context) ([]byte, error) {
+				return []byte{0xFF, 0xD8, 0xFF, 0xD9}, nil
+			},
+			EventBus: events.NewBus(),
+		},
+	})
+
+	getServicesBody := `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><GetServices xmlns="http://www.onvif.org/ver10/device/wsdl"><IncludeCapability>true</IncludeCapability></GetServices></s:Body></s:Envelope>`
+	svcResp, err := srv.deviceHandler.Handle("GetServices", getServicesBody, "192.168.1.50:8000")
+	require.NoError(t, err)
+	assert.Contains(t, svcResp, `<trt:Capabilities SnapshotUri="true">`)
+
+	handler := srv.HTTPHandler()
+	unauthReq := httptest.NewRequest(http.MethodGet, "/api/sdcard/events/latest/snapshot.jpg?camera=einfahrt", nil)
+	unauthW := httptest.NewRecorder()
+	handler.ServeHTTP(unauthW, unauthReq)
+	require.Equal(t, http.StatusUnauthorized, unauthW.Code)
+	wwwAuth := strings.Join(unauthW.Header().Values("WWW-Authenticate"), "\n")
+	assert.Contains(t, wwwAuth, "Basic realm=")
+	assert.Contains(t, wwwAuth, "Digest realm=")
+
+	// Extract nonce from Digest challenge and verify HTTP Digest Auth succeeds on snapshot endpoint
+	var digestChallenge string
+	for _, hdr := range unauthW.Header().Values("WWW-Authenticate") {
+		if strings.HasPrefix(hdr, "Digest ") {
+			digestChallenge = hdr
+			break
+		}
+	}
+	require.NotEmpty(t, digestChallenge)
+	params := ParseDigestAuthorization(digestChallenge)
+	nonce := params["nonce"]
+	require.NotEmpty(t, nonce)
+
+	uri := "/api/sdcard/events/latest/snapshot.jpg?camera=einfahrt"
+	ha1 := md5Hex("bridgeuser:" + ONVIFAuthRealm + ":bridgepass")
+	ha2 := md5Hex("GET:" + uri)
+	nc := "00000001"
+	cnonce := "abcdef123456"
+	response := md5Hex(fmt.Sprintf("%s:%s:%s:%s:auth:%s", ha1, nonce, nc, cnonce, ha2))
+
+	authReq := httptest.NewRequest(http.MethodGet, uri, nil)
+	authReq.Header.Set("Authorization", fmt.Sprintf(
+		`Digest username="bridgeuser", realm="%s", nonce="%s", uri="%s", qop=auth, nc=%s, cnonce="%s", response="%s", algorithm=MD5`,
+		ONVIFAuthRealm, nonce, uri, nc, cnonce, response,
+	))
+	authW := httptest.NewRecorder()
+	handler.ServeHTTP(authW, authReq)
+	assert.Equal(t, http.StatusOK, authW.Code)
+	assert.Equal(t, []byte{0xFF, 0xD8, 0xFF, 0xD9}, authW.Body.Bytes())
 }
 
 func TestONVIF_DynamicResolution720p(t *testing.T) {
@@ -1015,9 +1093,9 @@ func TestMediaHandler_DynamicVideoCodec(t *testing.T) {
 		opts, err = mh.Handle("GetVideoEncoderConfigurationOptions", reqOptions, "192.168.1.50:8000")
 		must.NoError(err)
 		assertValidXML(t, opts)
+		is.Contains(opts, "<tt:H264>", "H.264 options must always remain advertised for NVR / Scrypted compatibility")
 		is.Contains(opts, "<tt:H265>")
 		is.Contains(opts, "<tt:H265ProfilesSupported>Main</tt:H265ProfilesSupported>")
-		is.NotContains(opts, "<tt:H264>")
 	})
 
 	t.Run("multi-camera channels report independent codecs including prefix-similar paths", func(t *testing.T) {
@@ -1083,31 +1161,29 @@ func TestMediaHandler_DynamicVideoCodec(t *testing.T) {
 		optsTests := []struct {
 			name        string
 			reqXML      string
-			wantBlock   string
+			wantBlocks  []string
 			forbidBlock string
 		}{
 			{
 				name:        "profile token cam selects h264",
 				reqXML:      `<trt:GetVideoEncoderConfigurationOptions><trt:ProfileToken>Profile_cam_Main</trt:ProfileToken></trt:GetVideoEncoderConfigurationOptions>`,
-				wantBlock:   "<tt:H264>",
+				wantBlocks:  []string{"<tt:H264>"},
 				forbidBlock: "<tt:H265>",
 			},
 			{
-				name:        "profile token cam2 selects h265 despite cam prefix",
-				reqXML:      `<trt:GetVideoEncoderConfigurationOptions><trt:ProfileToken>Profile_cam2_Main</trt:ProfileToken></trt:GetVideoEncoderConfigurationOptions>`,
-				wantBlock:   "<tt:H265>",
-				forbidBlock: "<tt:H264>",
+				name:       "profile token cam2 advertises both h264 and h265 despite cam prefix",
+				reqXML:     `<trt:GetVideoEncoderConfigurationOptions><trt:ProfileToken>Profile_cam2_Main</trt:ProfileToken></trt:GetVideoEncoderConfigurationOptions>`,
+				wantBlocks: []string{"<tt:H264>", "<tt:H265>"},
 			},
 			{
-				name:        "config token cam2 selects h265",
-				reqXML:      `<trt:GetVideoEncoderConfigurationOptions><trt:ConfigurationToken>VideoEncoderConfig_cam2_Main</trt:ConfigurationToken></trt:GetVideoEncoderConfigurationOptions>`,
-				wantBlock:   "<tt:H265>",
-				forbidBlock: "<tt:H264>",
+				name:       "config token cam2 advertises both h264 and h265",
+				reqXML:     `<trt:GetVideoEncoderConfigurationOptions><trt:ConfigurationToken>VideoEncoderConfig_cam2_Main</trt:ConfigurationToken></trt:GetVideoEncoderConfigurationOptions>`,
+				wantBlocks: []string{"<tt:H264>", "<tt:H265>"},
 			},
 			{
 				name:        "config token VideoEncoderConfig_Main falls back to primary h264",
 				reqXML:      `<trt:GetVideoEncoderConfigurationOptions><trt:ConfigurationToken>VideoEncoderConfig_Main</trt:ConfigurationToken></trt:GetVideoEncoderConfigurationOptions>`,
-				wantBlock:   "<tt:H264>",
+				wantBlocks:  []string{"<tt:H264>"},
 				forbidBlock: "<tt:H265>",
 			},
 		}
@@ -1121,9 +1197,121 @@ func TestMediaHandler_DynamicVideoCodec(t *testing.T) {
 				resp, err := mh.Handle("GetVideoEncoderConfigurationOptions", tt.reqXML, "192.168.1.50:8000")
 				subMust.NoError(err)
 				assertValidXML(t, resp)
-				subIs.Contains(resp, tt.wantBlock)
-				subIs.NotContains(resp, tt.forbidBlock)
+				for _, want := range tt.wantBlocks {
+					subIs.Contains(resp, want)
+				}
+				if tt.forbidBlock != "" {
+					subIs.NotContains(resp, tt.forbidBlock)
+				}
 			})
 		}
 	})
+}
+
+func TestMediaHandler_ScryptedAutoconfigureAndOSDs(t *testing.T) {
+	t.Parallel()
+	is := assert.New(t)
+	must := require.New(t)
+
+	bus := events.NewBus()
+	var appliedResolutions []string
+	changeRes := func(res string) error {
+		appliedResolutions = append(appliedResolutions, res)
+		return nil
+	}
+
+	mh := NewMediaHandler(8554, "steinel", "aac", 8000, changeRes, bus)
+	mh.SetChannels([]CameraChannel{
+		{
+			Index:          1,
+			Name:           "Einfahrt",
+			Path:           "steinel",
+			AudioCodec:     "aac",
+			Resolution:     "1080p",
+			VideoCodecFunc: func() string { return "h265" },
+			ChangeResFunc:  changeRes,
+			EventBus:       bus,
+		},
+	})
+
+	// 1. GetServiceCapabilities (called by Scrypted canConfigureEncoding)
+	caps, err := mh.Handle("", `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><GetServiceCapabilities xmlns="http://www.onvif.org/ver10/media/wsdl" /></s:Body></s:Envelope>`, "127.0.0.1:8000")
+	must.NoError(err)
+	assertValidXML(t, caps)
+	is.Contains(caps, "<trt:ProfileCapabilities")
+
+	// 2. node-onvif SetVideoEncoderConfiguration uses spaces around '=' in token = "..."
+	setMainXML := `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><SetVideoEncoderConfiguration xmlns="http://www.onvif.org/ver10/media/wsdl"><Configuration token = "VideoEncoderConfig_Main"><Resolution xmlns="http://www.onvif.org/ver10/schema"><Width>1920</Width><Height>1080</Height></Resolution></Configuration><ForcePersistence>true</ForcePersistence></SetVideoEncoderConfiguration></s:Body></s:Envelope>`
+	setMainResp, err := mh.Handle("", setMainXML, "127.0.0.1:8000")
+	must.NoError(err)
+	assertValidXML(t, setMainResp)
+	is.Contains(setMainResp, "SetVideoEncoderConfigurationResponse")
+
+	// 3. Subsequent Profile_Sub autoconfigure pass (640x360) must NOT clobber 1080p main stream
+	setSubXML := `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><SetVideoEncoderConfiguration xmlns="http://www.onvif.org/ver10/media/wsdl"><Configuration token = "VideoEncoderConfig_Sub"><Resolution xmlns="http://www.onvif.org/ver10/schema"><Width>640</Width><Height>360</Height></Resolution></Configuration><ForcePersistence>true</ForcePersistence></SetVideoEncoderConfiguration></s:Body></s:Envelope>`
+	setSubResp, err := mh.Handle("", setSubXML, "127.0.0.1:8000")
+	must.NoError(err)
+	assertValidXML(t, setSubResp)
+	is.Equal([]string{"1080p"}, appliedResolutions, "Profile_Sub SetVideoEncoderConfiguration must not downgrade main stream to 360p")
+	is.Equal("1080p", bus.GetStatus().Resolution)
+
+	// 4. GetVideoEncoderConfiguration (follow-up readback by node-onvif after SetVideoEncoderConfiguration)
+	getVecMain, err := mh.Handle("", `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><GetVideoEncoderConfiguration xmlns="http://www.onvif.org/ver10/media/wsdl"><ConfigurationToken>VideoEncoderConfig_Main</ConfigurationToken></GetVideoEncoderConfiguration></s:Body></s:Envelope>`, "127.0.0.1:8000")
+	must.NoError(err)
+	assertValidXML(t, getVecMain)
+	is.Contains(getVecMain, `<trt:Configuration token="VideoEncoderConfig_Main">`)
+	is.Contains(getVecMain, "<tt:Width>1920</tt:Width>")
+
+	getVecSub, err := mh.Handle("", `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><GetVideoEncoderConfiguration xmlns="http://www.onvif.org/ver10/media/wsdl"><ConfigurationToken>VideoEncoderConfig_Sub</ConfigurationToken></GetVideoEncoderConfiguration></s:Body></s:Envelope>`, "127.0.0.1:8000")
+	must.NoError(err)
+	assertValidXML(t, getVecSub)
+	is.Contains(getVecSub, `<trt:Configuration token="VideoEncoderConfig_Sub">`)
+	is.Contains(getVecSub, "<tt:Width>640</tt:Width>")
+
+	// 5. SetAudioEncoderConfiguration + GetAudioEncoderConfiguration (called by Scrypted autoconfigureCodecs)
+	setAecResp, err := mh.Handle("", `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><SetAudioEncoderConfiguration xmlns="http://www.onvif.org/ver10/media/wsdl"><Configuration token = "AudioEncoderConfig_1"><Encoding xmlns="http://www.onvif.org/ver10/schema">G711</Encoding></Configuration></SetAudioEncoderConfiguration></s:Body></s:Envelope>`, "127.0.0.1:8000")
+	must.NoError(err)
+	assertValidXML(t, setAecResp)
+	is.Contains(setAecResp, "SetAudioEncoderConfigurationResponse")
+
+	getAecResp, err := mh.Handle("", `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><GetAudioEncoderConfiguration xmlns="http://www.onvif.org/ver10/media/wsdl"><ConfigurationToken>AudioEncoderConfig_1</ConfigurationToken></GetAudioEncoderConfiguration></s:Body></s:Envelope>`, "127.0.0.1:8000")
+	must.NoError(err)
+	assertValidXML(t, getAecResp)
+	is.Contains(getAecResp, `<trt:Configuration token="AudioEncoderConfig_1">`)
+
+	// 6. GetOSDs (called by Scrypted getVideoTextOverlays)
+	osdsResp, err := mh.Handle("", `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><GetOSDs xmlns="http://www.onvif.org/ver10/media/wsdl" ></GetOSDs></s:Body></s:Envelope>`, "127.0.0.1:8000")
+	must.NoError(err)
+	assertValidXML(t, osdsResp)
+	is.Contains(osdsResp, `<trt:OSDs token="OSD_1">`)
+	is.Contains(osdsResp, "<tt:Type>DateAndTime</tt:Type>")
+
+	// 7. GetAudioEncoderConfiguration returns an error when audio is disabled ("none")
+	mhNoAudio := NewMediaHandler(8554, "steinel", "none", 8000, nil, bus)
+	mhNoAudio.SetChannels([]CameraChannel{{Index: 1, Name: "L620", Path: "steinel", AudioCodec: "none", Resolution: "1080p", EventBus: bus}})
+	_, err = mhNoAudio.Handle("GetAudioEncoderConfiguration", `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><GetAudioEncoderConfiguration xmlns="http://www.onvif.org/ver10/media/wsdl"><ConfigurationToken>AudioEncoderConfig_1</ConfigurationToken></GetAudioEncoderConfiguration></s:Body></s:Envelope>`, "127.0.0.1:8000")
+	is.Error(err, "GetAudioEncoderConfiguration must fail when audio_codec is none")
+}
+
+func TestResolveChannelForTokens_PrimaryTokensDoNotCollideWithCamera2MainPath(t *testing.T) {
+	mh := NewMediaHandler(8554, "front", "aac", 8000, nil, events.NewBus())
+	mh.SetChannels([]CameraChannel{
+		{Index: 1, Name: "Front", Path: "front", Resolution: "1080p", EventBus: events.NewBus()},
+		{Index: 2, Name: "MainGate", Path: "Main", Resolution: "720p", EventBus: events.NewBus()},
+	})
+
+	ch := mh.resolveChannelForTokens("", "VideoEncoderConfig_Main", "")
+	require.NotNil(t, ch)
+	assert.Equal(t, 1, ch.Index)
+	assert.Equal(t, "front", ch.Path)
+
+	chSub := mh.resolveChannelForTokens("Profile_Sub", "", "")
+	require.NotNil(t, chSub)
+	assert.Equal(t, 1, chSub.Index)
+	assert.Equal(t, "front", chSub.Path)
+
+	ch2 := mh.resolveChannelForTokens("", "VideoEncoderConfig_Main_Main", "")
+	require.NotNil(t, ch2)
+	assert.Equal(t, 2, ch2.Index)
+	assert.Equal(t, "Main", ch2.Path)
 }
