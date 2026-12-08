@@ -2,6 +2,24 @@
 
 Alle wichtigen Änderungen für das **Steinel CAM Bridge Beta** Add-on werden hier dokumentiert.
 
+## 1.6.0-beta.6
+
+> **Hinweis:** Dieses Release fasst alle Neuerungen der Version 1.6.0 (Beta.1 bis Beta.6) zusammen.
+
+### 🚀 Highlights & Neuerungen (v1.6.0)
+
+#### 🆕 Neu in Beta.6
+- **Pfad-basiertes Multi-Kamera-Routing für REST-API & MQTT-URLs** (*@Afrouper*, Fixes #57):
+  - **Konsistente Kamera-Pfade**: Alle Kamera-REST-Endpunkte sind nun zusätzlich pfadbasiert unter `/api/cameras/<pfad>/...` erreichbar (`status`, `light`, `debug/command`, `sdcard/events`, `sdcard/events/<id>/thumbnail.jpg`, `video.mp4`). Die bisherigen Endpunkte (`/api/sdcard/events/...` und `?camera=<pfad>`) bleiben vollständig abwärtskompatibel erhalten.
+  - **⚠️ Change (MQTT-Payload-URLs)**: `thumbnail_url` und `video_url` in den MQTT-Events (`event/recording`, `recording/latest` / `sensor.letzte_sd_aufnahme`) verwenden ab dieser Version das pfadbasierte Format `/api/cameras/<pfad>/sdcard/events/...`. Damit wird im Multi-Kamera-Betrieb verhindert, dass Thumbnail- und Video-Abrufe der zweiten (oder weiteren) Kamera fälschlicherweise auf Kamera 1 geroutet werden (und dort z. B. bei der L 625 ein `HTTP 501 Thumbnail not supported on this model` auslösen).
+  - **Cache-Fallback für Legacy-URLs**: Aufrufe an `/api/sdcard/events/<id>/...` ohne `?camera=` prüfen bei Nichtfinden im Standard-Cache automatisch die lokalen Caches aller registrierten Kameras.
+
+#### 📦 Bereits in Beta.1 bis Beta.5 enthalten
+- **Sofia-Stream-Recovery, isolierter RTSP-Rückkanal, Zwei-Socket-OPTalk, H.265-Pipeline & `controlDemux` (L 620 / XLED CAM 1)** (*@szoux*, #89, #91, #92, #96, #97, #98, #99, Fixes #83)
+- **Live-Keyframe-Snapshots (L 625 Vorschau) & Concurrency-/Sicherheits-Härtung** (*@Afrouper*, `beta.4`–`beta.5`)
+- **L 625 Freeze-Schutz, Diagnose-Endpunkt (`debug_api`), RTSP-Kontinuität & Kamera-Einstellungen** (*@Grossmeister-T*, #84, #85, #86, #87, #88, #93)
+- **Abhängigkeiten** (*@dependabot[bot]*, #90, #100, #101, #102)
+
 ## 1.6.0-beta.5
 
 > **Hinweis:** Dieses Release fasst alle Neuerungen der Version 1.6.0 (Beta.1 bis Beta.5) zusammen.
