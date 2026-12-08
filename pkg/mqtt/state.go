@@ -12,6 +12,15 @@ import (
 	"github.com/Afrouper/steinel-cam-bridge/pkg/storage"
 )
 
+// cameraScopedURL scopes /api/sdcard/... paths under /api/cameras/<camPath>/sdcard/...
+// when a camera path is known, ensuring multi-camera recording and thumbnail URLs are unambiguous.
+func cameraScopedURL(baseHTTPURL, camPath, rawPath string) string {
+	if camPath != "" && strings.HasPrefix(rawPath, "/api/sdcard/") {
+		rawPath = "/api/cameras/" + camPath + strings.TrimPrefix(rawPath, "/api")
+	}
+	return fmt.Sprintf("%s%s", baseHTTPURL, rawPath)
+}
+
 // PublishRecordingEvent publishes a new recording event to Home Assistant MQTT.
 func (c *Client) PublishRecordingEvent(item storage.RecordingItem) {
 	if item.ID == "" || item.StartTime.IsZero() {
@@ -28,6 +37,7 @@ func (c *Client) PublishRecordingEvent(item storage.RecordingItem) {
 		return
 	}
 
+	var camPath string
 	if item.Camera != "" {
 		c.camerasMu.RLock()
 		for _, dev := range c.cameras {
@@ -36,6 +46,7 @@ func (c *Client) PublishRecordingEvent(item storage.RecordingItem) {
 				strings.EqualFold(dev.Name, item.Camera) ||
 				strings.EqualFold(dev.nodeID, item.Camera) {
 				targetBaseTopic = dev.baseTopic
+				camPath = strings.Trim(dev.Path, "/")
 				break
 			}
 		}
@@ -53,10 +64,10 @@ func (c *Client) PublishRecordingEvent(item storage.RecordingItem) {
 		"timestamp":       item.StartTime.Format(time.RFC3339),
 		"duration_sec":    item.DurationSeconds,
 		"file_size_bytes": item.FileSizeBytes,
-		"video_url":       fmt.Sprintf("%s%s", c.cfg.BridgeHTTPURL, item.VideoURL),
+		"video_url":       cameraScopedURL(c.cfg.BridgeHTTPURL, camPath, item.VideoURL),
 	}
 	if item.ThumbnailURL != "" {
-		payload["thumbnail_url"] = fmt.Sprintf("%s%s", c.cfg.BridgeHTTPURL, item.ThumbnailURL)
+		payload["thumbnail_url"] = cameraScopedURL(c.cfg.BridgeHTTPURL, camPath, item.ThumbnailURL)
 	}
 
 	data, err := json.Marshal(payload)

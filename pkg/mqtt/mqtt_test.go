@@ -1,6 +1,7 @@
 package mqtt
 
 import (
+	"encoding/json"
 	"fmt"
 	"sync"
 	"testing"
@@ -771,4 +772,43 @@ func TestHandleCommand_SkipsOptimisticOnError(t *testing.T) {
 	}
 
 	assert.Empty(t, mockCl.published, "failed callbacks must not publish optimistic MQTT state")
+}
+
+func TestPublishRecordingEvent_MultiCameraScopedURLs(t *testing.T) {
+	mockCl := &mockPahoClient{published: make(map[string]string)}
+	c := NewClient(Config{
+		TopicPrefix:   "steinel",
+		DeviceID:      "de-cam1",
+		BridgeHTTPURL: "http://192.168.1.10:8004",
+	}, Callbacks{}, nil)
+	c.client = mockCl
+
+	c.RegisterCamera(CameraDevice{
+		Name:     "Muelltonnen",
+		DeviceID: "de-cam2",
+		Path:     "steinel-muelltonnen",
+	})
+
+	c.PublishRecordingEvent(storage.RecordingItem{
+		ID:              "1796020519",
+		Camera:          "steinel-muelltonnen",
+		StartTime:       time.Date(2026, 11, 30, 6, 38, 5, 0, time.UTC),
+		EndTime:         time.Date(2026, 11, 30, 6, 38, 35, 0, time.UTC),
+		DurationSeconds: 30,
+		EventType:       "motion",
+		FileSizeBytes:   6920601,
+		ThumbnailURL:    "/api/sdcard/events/1796020519/thumbnail.jpg",
+		VideoURL:        "/api/sdcard/events/1796020519/video.mp4",
+	})
+
+	raw, ok := mockCl.published["steinel/de-cam2/event/recording"]
+	if !ok {
+		t.Fatalf("expected published event on steinel/de-cam2/event/recording, got keys: %v", mockCl.published)
+	}
+	var payload map[string]interface{}
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		t.Fatalf("failed to unmarshal payload: %v", err)
+	}
+	assert.Equal(t, "http://192.168.1.10:8004/api/cameras/steinel-muelltonnen/sdcard/events/1796020519/thumbnail.jpg", payload["thumbnail_url"])
+	assert.Equal(t, "http://192.168.1.10:8004/api/cameras/steinel-muelltonnen/sdcard/events/1796020519/video.mp4", payload["video_url"])
 }

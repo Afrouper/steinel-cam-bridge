@@ -65,6 +65,54 @@ func (s *Server) handleAPICameras(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(channels)
 }
 
+// handleAPICameraSubroute routes path-scoped camera API requests under /api/cameras/<camera>/...
+// to the corresponding endpoint handlers while preserving backward compatibility with ?camera=<path>.
+func (s *Server) handleAPICameraSubroute(w http.ResponseWriter, r *http.Request) {
+	subPath := strings.TrimPrefix(r.URL.Path, "/api/cameras/")
+	if subPath == "" {
+		s.handleAPICameras(w, r)
+		return
+	}
+
+	cam, rest, hasRest := strings.Cut(subPath, "/")
+	ch, ok := s.findChannel(cam)
+	if !ok {
+		http.Error(w, `{"error":"unknown camera"}`, http.StatusNotFound)
+		return
+	}
+
+	if !hasRest || rest == "" {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ch)
+		return
+	}
+
+	r2 := r.Clone(r.Context())
+	r2.URL.Path = "/api/" + rest
+	q := r2.URL.Query()
+	camKey := ch.Path
+	if camKey == "" {
+		camKey = cam
+	}
+	q.Set("camera", camKey)
+	r2.URL.RawQuery = q.Encode()
+
+	switch {
+	case rest == "status":
+		s.handleAPIStatus(w, r2)
+	case rest == "light":
+		s.handleAPILight(w, r2)
+	case rest == "debug/command":
+		s.handleAPIDebugCommand(w, r2)
+	case rest == "sdcard/events":
+		s.handleAPISDCardEvents(w, r2)
+	case strings.HasPrefix(rest, "sdcard/events/"):
+		s.handleAPISDCardItem(w, r2)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
 // handleAPIStatus returns the current camera and bridge telemetry as JSON.
 func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 	cam := r.URL.Query().Get("camera")
@@ -240,6 +288,31 @@ func (s *Server) handleAPISDCardItem(w http.ResponseWriter, r *http.Request) {
 		}
 		http.Error(w, `{"error":"camera offline"}`, http.StatusServiceUnavailable)
 		return
+	}
+
+	// If no ?camera= was specified (e.g. legacy URLs), check if the recording ID is cached on another channel.
+	if cam == "" && id != "latest" {
+		hasCached := func(p storage.RecordingProvider) bool {
+			if fp, ok := p.(interface{ GetCachedVideoPath(string) (string, bool) }); ok {
+				_, exists := fp.GetCachedVideoPath(id)
+				return exists
+			}
+			return false
+		}
+		if !hasCached(provider) {
+			s.channelsMu.RLock()
+			channels := make([]CameraChannel, len(s.channels))
+			copy(channels, s.channels)
+			s.channelsMu.RUnlock()
+			for _, ch := range channels {
+				if ch.RecordingProvider != nil {
+					if cp := ch.RecordingProvider(); cp != nil && hasCached(cp) {
+						provider = cp
+						break
+					}
+				}
+			}
+		}
 	}
 
 	// 1. Single recording metadata query: GET /api/sdcard/events/{id}

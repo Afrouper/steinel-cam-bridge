@@ -123,6 +123,7 @@ func NewServer(
 	mux.HandleFunc("/onvif/replay_service", s.handleSOAP)
 	mux.HandleFunc("/onvif/recording_service", s.handleSOAP)
 	mux.HandleFunc("/api/cameras", s.withBasicAuth(s.handleAPICameras))
+	mux.HandleFunc("/api/cameras/", s.withBasicAuth(s.handleAPICameraSubroute))
 	mux.HandleFunc("/api/status", s.withBasicAuth(s.handleAPIStatus))
 	mux.HandleFunc("/api/light", s.withBasicAuth(s.handleAPILight))
 	mux.HandleFunc("/api/debug/command", s.withBasicAuth(s.handleAPIDebugCommand))
