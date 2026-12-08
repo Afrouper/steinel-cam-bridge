@@ -1,6 +1,7 @@
 package rtsp
 
 import (
+	"bytes"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -393,4 +394,34 @@ func TestStream_CodecRoundTripH264ToH265AndBackToH264(t *testing.T) {
 
 	// 4 keyframe packets + 1 P-frame = 5 packets delivered immediately via joinBurst!
 	require.Eventually(t, func() bool { return len(reader.snapshot()) >= 5 }, time.Second, 10*time.Millisecond)
+}
+
+func TestStream_LatestKeyframeAnnexB_H265(t *testing.T) {
+	srv, err := NewServer(18592, "cam265", "none", "", "")
+	require.NoError(t, err)
+	require.NoError(t, srv.Start())
+	defer srv.Close()
+
+	st := srv.PrimaryStream()
+	require.True(t, st.SetVideoCodec(VideoCodecH265))
+	st.SetVideoOptions(false, 0)
+
+	cam := newFakeH265Camera(1, 90000, 0x4242)
+	for _, p := range cam.keyframe() {
+		st.WriteVideoPacket(p)
+	}
+	for _, p := range cam.pframe() {
+		st.WriteVideoPacket(p)
+	}
+
+	codec, annexB, capturedAt, ok := st.LatestKeyframeAnnexB()
+	require.True(t, ok)
+	assert.Equal(t, VideoCodecH265, codec)
+	assert.False(t, capturedAt.IsZero())
+	assert.True(t, bytes.HasPrefix(annexB, []byte{0x00, 0x00, 0x00, 0x01}))
+	assert.Contains(t, string(annexB), string(testH265VPS))
+	assert.Contains(t, string(annexB), string(testH265SPS1080))
+	assert.Contains(t, string(annexB), string(testH265PPS))
+	// Reassembled IRAP slice (NAL type 19 -> (19<<1)=0x26, 0x01, 0x01..0x06)
+	assert.Contains(t, string(annexB), string([]byte{0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06}))
 }

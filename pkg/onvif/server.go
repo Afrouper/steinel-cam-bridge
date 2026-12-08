@@ -38,6 +38,7 @@ type Server struct {
 	recordingHandler  *RecordingHandler
 	discovery         *DiscoveryServer
 	recordingProvider func() storage.RecordingProvider
+	liveSnapshotFunc  func(ctx context.Context) ([]byte, error)
 	debugCommand      DebugCommandFunc
 
 	channelsMu sync.RWMutex
@@ -206,6 +207,14 @@ func (s *Server) RecordingProvider() storage.RecordingProvider {
 		return nil
 	}
 	return s.recordingProvider()
+}
+
+// SetLiveSnapshotFunc registers the primary live JPEG snapshot generator for
+// GET /api/sdcard/events/latest/snapshot.jpg.
+func (s *Server) SetLiveSnapshotFunc(fn func(ctx context.Context) ([]byte, error)) {
+	s.channelsMu.Lock()
+	defer s.channelsMu.Unlock()
+	s.liveSnapshotFunc = fn
 }
 
 // HTTPHandler returns the underlying HTTP handler for testing and inspection.

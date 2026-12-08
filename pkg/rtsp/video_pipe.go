@@ -72,27 +72,32 @@ type videoPipe struct {
 	gateSince time.Time
 
 	// group-of-pictures cache (packets already rewritten for output)
-	gop           []*rtp.Packet
-	gopBytes      int
-	gopValid      bool
-	keyUnitLen    int
-	keyUnitDone   bool
-	keyUnitIDR    bool
-	holdStarted   time.Time
-	holdActive    bool
-	holdTimedOut  bool // holdMax is over, wait for live video before holding again
-	holdFrames    uint64
-	joinBursts    uint64
-	restarts      uint64
-	vps           []byte
-	sps, pps      []byte
-	paramsDirty   bool
-	width         int
-	height        int
-	sizeSince     time.Time
-	lastLiveAt    time.Time
-	codecSwitchAt time.Time
-	onHoldChange  func(active bool)
+	gop            []*rtp.Packet
+	gopBytes       int
+	gopValid       bool
+	keyUnitLen     int
+	keyUnitDone    bool
+	keyUnitIDR     bool
+	holdStarted    time.Time
+	holdActive     bool
+	holdTimedOut   bool // holdMax is over, wait for live video before holding again
+	holdFrames     uint64
+	joinBursts     uint64
+	restarts       uint64
+	vps            []byte
+	sps, pps       []byte
+	paramsDirty    bool
+	width          int
+	height         int
+	sizeSince      time.Time
+	lastLiveAt     time.Time
+	codecSwitchAt  time.Time
+	snapScratch    []*rtp.Packet
+	snapPkts       []*rtp.Packet
+	snapAt         time.Time
+	snapInProgress bool
+	snapIDR        bool
+	onHoldChange   func(active bool)
 	// onHoldTimeout is called once when holding ends because holdMax is over.
 	onHoldTimeout func()
 }
@@ -123,6 +128,13 @@ func (p *videoPipe) setCodec(codec string, now time.Time) {
 	p.width = 0
 	p.height = 0
 	p.sizeSince = time.Time{}
+	clear(p.snapScratch)
+	p.snapScratch = nil
+	clear(p.snapPkts)
+	p.snapPkts = nil
+	p.snapAt = time.Time{}
+	p.snapInProgress = false
+	p.snapIDR = false
 }
 
 func (p *videoPipe) inspectPacket(payload []byte) pipePacketInfo {
@@ -202,7 +214,46 @@ func (p *videoPipe) ingest(pkt *rtp.Packet, now time.Time) *rtp.Packet {
 	}
 
 	p.remember(out, info, now)
+	p.rememberSnapshot(out, info, now)
 	return out
+}
+
+func (p *videoPipe) rememberSnapshot(out *rtp.Packet, info pipePacketInfo, now time.Time) {
+	if info.keyStart && (!p.snapInProgress || p.snapIDR) {
+		clear(p.snapScratch)
+		p.snapScratch = p.snapScratch[:0]
+		p.snapInProgress = true
+		p.snapIDR = false
+	}
+	if !p.snapInProgress {
+		return
+	}
+	if !info.keyStart && !info.keyFrame && !p.snapIDR {
+		clear(p.snapScratch)
+		p.snapScratch = p.snapScratch[:0]
+		p.snapInProgress = false
+		return
+	}
+	if len(p.snapScratch) >= maxKeyUnitPackets {
+		clear(p.snapScratch)
+		p.snapScratch = p.snapScratch[:0]
+		p.snapInProgress = false
+		p.snapIDR = false
+		return
+	}
+	p.snapScratch = append(p.snapScratch, out)
+	if info.keyFrame {
+		p.snapIDR = true
+	}
+	if p.snapIDR && out.Marker {
+		clear(p.snapPkts)
+		p.snapPkts = append(p.snapPkts[:0], p.snapScratch...)
+		p.snapAt = now
+		clear(p.snapScratch)
+		p.snapScratch = p.snapScratch[:0]
+		p.snapInProgress = false
+		p.snapIDR = false
+	}
 }
 
 // videoOutSSRC is the constant SSRC of the outgoing video stream.

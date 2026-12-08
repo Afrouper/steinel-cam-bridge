@@ -12,6 +12,8 @@ import (
 	"github.com/bluenviron/gortsplib/v4"
 	"github.com/bluenviron/gortsplib/v4/pkg/description"
 	"github.com/bluenviron/gortsplib/v4/pkg/format"
+	"github.com/bluenviron/gortsplib/v4/pkg/format/rtph264"
+	"github.com/bluenviron/gortsplib/v4/pkg/format/rtph265"
 	"github.com/bluenviron/gortsplib/v4/pkg/format/rtpmpeg4audio"
 	"github.com/bluenviron/mediacommon/pkg/codecs/mpeg4audio"
 	"github.com/pion/rtp"
@@ -733,4 +735,121 @@ func (st *Stream) ResolveVideoCodec() string {
 		st.runOnDescribe()
 	}
 	return st.VideoCodec()
+}
+
+// LatestKeyframeAnnexB decodes the most recently received keyframe access unit
+// into an Annex-B elementary stream (prefixed with parameter sets when known)
+// so snapshot callers can render a live JPEG without disturbing active viewers.
+func (st *Stream) LatestKeyframeAnnexB() (codec string, annexB []byte, capturedAt time.Time, ok bool) {
+	st.mu.RLock()
+	vpsFallback := bytes.Clone(st.h265VPS)
+	spsFallback := bytes.Clone(st.h264SPS)
+	ppsFallback := bytes.Clone(st.h264PPS)
+	if st.videoCodec == VideoCodecH265 {
+		spsFallback = bytes.Clone(st.h265SPS)
+		ppsFallback = bytes.Clone(st.h265PPS)
+	}
+	st.mu.RUnlock()
+
+	st.video.mu.Lock()
+	codec = st.video.codec
+	capturedAt = st.video.snapAt
+	pkts := append([]*rtp.Packet(nil), st.video.snapPkts...)
+	vps := bytes.Clone(st.video.vps)
+	sps := bytes.Clone(st.video.sps)
+	pps := bytes.Clone(st.video.pps)
+	st.video.mu.Unlock()
+
+	if len(pkts) == 0 {
+		return "", nil, time.Time{}, false
+	}
+	if len(vps) == 0 {
+		vps = vpsFallback
+	}
+	if len(sps) == 0 {
+		sps = spsFallback
+	}
+	if len(pps) == 0 {
+		pps = ppsFallback
+	}
+
+	var out bytes.Buffer
+	writeNALU := func(nalu []byte) {
+		if len(nalu) == 0 {
+			return
+		}
+		out.Write([]byte{0x00, 0x00, 0x00, 0x01})
+		out.Write(nalu)
+	}
+
+	if codec == VideoCodecH265 {
+		dec := &rtph265.Decoder{}
+		if err := dec.Init(); err != nil {
+			return "", nil, time.Time{}, false
+		}
+		hasParams := len(vps) > 0 && len(sps) > 0 && len(pps) > 0
+		if hasParams {
+			writeNALU(vps)
+			writeNALU(sps)
+			writeNALU(pps)
+		}
+		wroteSlice := false
+		for _, pkt := range pkts {
+			nalus, err := dec.Decode(pkt)
+			if err != nil {
+				continue
+			}
+			for _, nalu := range nalus {
+				if len(nalu) < 2 {
+					continue
+				}
+				typ := (nalu[0] >> 1) & 0x3F
+				if hasParams && (typ == 32 || typ == 33 || typ == 34) {
+					continue
+				}
+				if typ <= 31 {
+					wroteSlice = true
+				}
+				writeNALU(nalu)
+			}
+		}
+		if !wroteSlice {
+			return "", nil, time.Time{}, false
+		}
+		return VideoCodecH265, out.Bytes(), capturedAt, true
+	}
+
+	dec := &rtph264.Decoder{PacketizationMode: 1}
+	if err := dec.Init(); err != nil {
+		return "", nil, time.Time{}, false
+	}
+	hasParams := len(sps) > 0 && len(pps) > 0
+	if hasParams {
+		writeNALU(sps)
+		writeNALU(pps)
+	}
+	wroteSlice := false
+	for _, pkt := range pkts {
+		nalus, err := dec.Decode(pkt)
+		if err != nil {
+			continue
+		}
+		for _, nalu := range nalus {
+			if len(nalu) == 0 {
+				continue
+			}
+			typ := nalu[0] & 0x1F
+			if hasParams && (typ == 7 || typ == 8) {
+				continue
+			}
+			if typ >= 1 && typ <= 5 {
+				wroteSlice = true
+			}
+			writeNALU(nalu)
+		}
+	}
+	if !wroteSlice {
+		return "", nil, time.Time{}, false
+	}
+	return VideoCodecH264, out.Bytes(), capturedAt, true
 }

@@ -1,6 +1,7 @@
 package rtsp
 
 import (
+	"bytes"
 	"encoding/hex"
 	"sync"
 	"testing"
@@ -487,4 +488,43 @@ func TestSetH265ParametersPreservedAcrossSetVideoCodec(t *testing.T) {
 	assert.Equal(t, vps, gotVPS, "SDP must immediately carry VPS")
 	assert.Equal(t, sps, gotSPS, "SDP must immediately carry SPS")
 	assert.Equal(t, pps, gotPPS, "SDP must immediately carry PPS")
+}
+
+func TestStream_LatestKeyframeAnnexB_H264(t *testing.T) {
+	srv, err := NewServer(18591, "cam", "none", "", "")
+	require.NoError(t, err)
+	require.NoError(t, srv.Start())
+	defer srv.Close()
+
+	st := srv.PrimaryStream()
+	st.SetVideoOptions(false, 0) // even with instantStart=false and holdLastFrame=0
+
+	_, _, _, ok := st.LatestKeyframeAnnexB()
+	assert.False(t, ok, "no keyframe captured yet")
+
+	cam := newFakeCamera(t, testSPS720, 10, 9000)
+	for _, p := range cam.pframe() {
+		st.WriteVideoPacket(p)
+	}
+	_, _, _, ok = st.LatestKeyframeAnnexB()
+	assert.False(t, ok, "P-frame before first keyframe must not populate snapshot")
+
+	for _, p := range cam.keyframe() {
+		st.WriteVideoPacket(p)
+	}
+	for _, p := range cam.pframe() {
+		st.WriteVideoPacket(p)
+	}
+
+	codec, annexB, capturedAt, ok := st.LatestKeyframeAnnexB()
+	require.True(t, ok)
+	assert.Equal(t, VideoCodecH264, codec)
+	assert.False(t, capturedAt.IsZero())
+
+	startCode := []byte{0x00, 0x00, 0x00, 0x01}
+	assert.True(t, bytes.HasPrefix(annexB, startCode))
+	assert.Contains(t, string(annexB), string(cam.sps))
+	assert.Contains(t, string(annexB), string(cam.pps))
+	// Reassembled IDR payload from the two FU-A fragments: 0x65 (type 5 with NRI=3 from 0x7C) + 01..06
+	assert.Contains(t, string(annexB), string([]byte{0x00, 0x00, 0x00, 0x01, 0x65, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06}))
 }

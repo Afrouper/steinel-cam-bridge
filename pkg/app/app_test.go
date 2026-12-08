@@ -297,3 +297,73 @@ func TestAppONVIFReflectsStreamVideoCodec(t *testing.T) {
 	is.Contains(h264Options, "<tt:H264>")
 	is.NotContains(h264Options, "<tt:H265>")
 }
+
+type fakeKeyframeSource struct {
+	codec      string
+	annexB     []byte
+	capturedAt time.Time
+	ok         bool
+	clients    int64
+}
+
+func (f *fakeKeyframeSource) LatestKeyframeAnnexB() (string, []byte, time.Time, bool) {
+	return f.codec, f.annexB, f.capturedAt, f.ok
+}
+
+func (f *fakeKeyframeSource) ActiveClients() int64 {
+	return f.clients
+}
+
+type countingLiveExtractor struct {
+	calls int
+	jpeg  []byte
+}
+
+func (c *countingLiveExtractor) IsAvailable() bool { return true }
+func (c *countingLiveExtractor) ExtractJPEGFromAnnexB(_ context.Context, _ string, _ []byte) ([]byte, error) {
+	c.calls++
+	return append([]byte(nil), c.jpeg...), nil
+}
+
+func TestNewLiveSnapshotFuncCachingAndL620Standby(t *testing.T) {
+	t0 := time.Now().Add(-5 * time.Second)
+	src := &fakeKeyframeSource{
+		codec:      "h264",
+		annexB:     []byte{0x00, 0x00, 0x00, 0x01, 0x65},
+		capturedAt: t0,
+		ok:         true,
+	}
+	ext := &countingLiveExtractor{jpeg: []byte{0xFF, 0xD8, 0xFF, 0xD9}}
+
+	// L 625: caches per keyframe timestamp and serves even with 0 active RTSP clients
+	fnL625 := newLiveSnapshotFunc(src, ext, false)
+	require.NotNil(t, fnL625)
+
+	img1, err := fnL625(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, ext.jpeg, img1)
+	assert.Equal(t, 1, ext.calls)
+
+	img2, err := fnL625(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, ext.jpeg, img2)
+	assert.Equal(t, 1, ext.calls, "same keyframe timestamp must reuse cached JPEG")
+
+	// Newer keyframe triggers re-extraction
+	src.capturedAt = t0.Add(2 * time.Second)
+	_, err = fnL625(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 2, ext.calls)
+
+	// L 620: stale keyframe with 0 active clients falls back (ErrFeatureDisabled)
+	src.capturedAt = time.Now().Add(-30 * time.Second)
+	fnL620 := newLiveSnapshotFunc(src, ext, true)
+	_, err = fnL620(context.Background())
+	assert.ErrorIs(t, err, storage.ErrFeatureDisabled)
+
+	// L 620 with active RTSP client serves live snapshot
+	src.clients = 1
+	_, err = fnL620(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 3, ext.calls)
+}
