@@ -523,3 +523,117 @@ func TestDemuxConn_WritePacketWithTimeoutResetsDeadline(t *testing.T) {
 	assert.True(t, rec.deadlines[1].IsZero(), "expected write deadline reset to zero after Write")
 	rec.mu.Unlock()
 }
+
+func TestClient_CloseUnblocksInFlightSendPacketImmediately(t *testing.T) {
+	stubConn := &nonUnblockingReadConn{blockCh: make(chan struct{})}
+	defer close(stubConn.blockCh)
+
+	client := NewClient("127.0.0.1", DefaultPort, "admin", "secret")
+	client.mu.Lock()
+	demux := client.attachDemuxLocked(stubConn)
+	client.isLoggedIn = true
+	client.sessionID = 0x77
+	client.mu.Unlock()
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := client.SendPacket(MsgFileSearchReq, []byte(`{"Name":"OPFileQuery"}`))
+		errCh <- err
+	}()
+
+	require.Eventually(t, func() bool {
+		demux.mu.Lock()
+		n := len(demux.pending)
+		demux.mu.Unlock()
+		return n == 1
+	}, time.Second, 5*time.Millisecond)
+
+	start := time.Now()
+	require.NoError(t, client.Close())
+	assert.Less(t, time.Since(start), 500*time.Millisecond, "Client.Close must not wait for 25s SendPacket timeout")
+
+	select {
+	case err := <-errCh:
+		require.Error(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("in-flight SendPacket stayed blocked after Client.Close()")
+	}
+}
+
+func TestControlDemux_LargePayloadAndSequenceSync(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer func() { _ = c1.Close() }()
+	defer func() { _ = c2.Close() }()
+
+	client := NewClient("127.0.0.1", DefaultPort, "admin", "")
+	client.mu.Lock()
+	demux := client.attachDemuxLocked(c1)
+	client.isLoggedIn = true
+	client.sessionID = 0x88
+	client.mu.Unlock()
+	defer func() { _ = demux.shutdown() }()
+
+	largeBody := `{"Name":"OPFileQuery","Ret":100,"Pad":"` + string(make([]byte, 80*1024)) + `"}`
+	// Replace NUL bytes in Pad so bytes.TrimRight and JSON stay valid.
+	largeBytes := []byte(largeBody)
+	for i := range largeBytes {
+		if largeBytes[i] == 0 {
+			largeBytes[i] = 'a'
+		}
+	}
+	largeBytes = append(largeBytes, 0x00)
+
+	seenSeq := make(chan uint32, 2)
+	go func() {
+		hdrBuf := make([]byte, HeaderLength)
+		for i := 0; i < 2; i++ {
+			if _, err := io.ReadFull(c2, hdrBuf); err != nil {
+				return
+			}
+			reqHdr, err := DecodeHeader(hdrBuf)
+			if err != nil {
+				return
+			}
+			seenSeq <- reqHdr.Sequence
+			if reqHdr.DataLength > 0 {
+				buf := make([]byte, reqHdr.DataLength)
+				if _, err := io.ReadFull(c2, buf); err != nil {
+					return
+				}
+			}
+
+			var respSeq uint32
+			var respPayload []byte
+			var respMsgID uint16
+			if i == 0 {
+				respSeq = reqHdr.Sequence + 30
+				respPayload = largeBytes
+				respMsgID = MsgFileSearchResp
+			} else {
+				respSeq = reqHdr.Sequence
+				respPayload = []byte(`{"Name":"KeepAlive","Ret":100}` + "\x00")
+				respMsgID = MsgKeepAliveResp
+			}
+			respHdr := Header{
+				Magic:      HeaderMagic,
+				SessionID:  reqHdr.SessionID,
+				Sequence:   respSeq,
+				MsgID:      respMsgID,
+				DataLength: uint32(len(respPayload)),
+			}
+			_, _ = c2.Write(append(respHdr.Encode(), respPayload...))
+		}
+	}()
+
+	got1, err := client.SendPacket(MsgFileSearchReq, []byte(`{"Name":"OPFileQuery"}`))
+	require.NoError(t, err)
+	assert.Greater(t, len(got1), 65535)
+
+	_, err = client.SendPacket(MsgKeepAliveReq, []byte(`{"Name":"KeepAlive"}`))
+	require.NoError(t, err)
+
+	seq1 := <-seenSeq
+	seq2 := <-seenSeq
+	assert.Equal(t, uint32(1), seq1)
+	assert.Equal(t, uint32(32), seq2, "client.sequence must synchronize across large firmware sequence jumps")
+}

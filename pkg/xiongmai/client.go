@@ -51,6 +51,7 @@ type Client struct {
 	telemetrySeq        atomic.Uint64
 	telemetryMu         sync.Mutex // lock order: telemetryMu -> c.mu -> c.pushMu
 	appliedTelemetrySeq uint64     // guarded by telemetryMu
+	closeMu             sync.Mutex
 	closeChan           chan struct{}
 	closed              atomic.Bool
 }
@@ -183,7 +184,9 @@ func (c *Client) Connect(ctx context.Context) error {
 	}
 	c.attachDemuxLocked(conn)
 	c.closed.Store(false)
+	c.closeMu.Lock()
 	c.closeChan = make(chan struct{})
+	c.closeMu.Unlock()
 	logger.Trace("Xiongmai", "🔌 TCP socket connected to %s, starting login handshake", c.addr)
 
 	// Step 1: Login
@@ -1096,6 +1099,10 @@ func (c *Client) SendKeepAlive() error {
 // sends the packet over the serialized control writer and awaits the Sequence-correlated response
 // from controlDemux without logging request payloads (preventing PassWord leaks - CWE-312).
 func (c *Client) sendRawPacketWithHeaderLocked(msgID uint16, channel byte, totalPkt byte, sessionID uint32, payload []byte) ([]byte, *Header, error) {
+	return c.sendRawPacketWithTimeoutLocked(msgID, channel, totalPkt, sessionID, payload, 0)
+}
+
+func (c *Client) sendRawPacketWithTimeoutLocked(msgID uint16, channel byte, totalPkt byte, sessionID uint32, payload []byte, timeoutOverride time.Duration) ([]byte, *Header, error) {
 	demux, err := c.ensureDemuxLocked()
 	if err != nil {
 		return nil, nil, err
@@ -1133,12 +1140,15 @@ func (c *Client) sendRawPacketWithHeaderLocked(msgID uint16, channel byte, total
 	}
 	defer demux.unregisterPending(reqSeq, waiter)
 
-	timeout := 10 * time.Second
-	switch msgID {
-	case MsgFileSearchReq, MsgFileSearchResp:
-		timeout = 25 * time.Second
-	case MsgLogoutReq:
-		timeout = 1 * time.Second
+	timeout := timeoutOverride
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+		switch msgID {
+		case MsgFileSearchReq, MsgFileSearchResp:
+			timeout = 25 * time.Second
+		case MsgLogoutReq:
+			timeout = 1 * time.Second
+		}
 	}
 
 	packet := append(hdr.Encode(), dataWithTerminator...)
@@ -1149,13 +1159,17 @@ func (c *Client) sendRawPacketWithHeaderLocked(msgID uint16, channel byte, total
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
+	closeCh := c.getCloseChan()
 
 	select {
 	case resp := <-waiter.ch:
-		if resp.hdr != nil && resp.hdr.Sequence > c.sequence && resp.hdr.Sequence-c.sequence <= 16 {
+		if resp.hdr != nil && resp.hdr.Sequence > c.sequence && resp.hdr.Sequence-c.sequence <= 1000 {
 			c.sequence = resp.hdr.Sequence
 		}
 		return resp.payload, resp.hdr, nil
+	case <-closeCh:
+		c.resetConnLocked()
+		return nil, nil, errControlClosed
 	case <-demux.closedCh:
 		readErr := demux.getReadErr()
 		c.resetConnLocked()
@@ -1174,6 +1188,10 @@ func (c *Client) sendRawPacketWithHeaderLocked(msgID uint16, channel byte, total
 // when mandated by the camera, sends the packet and reads/decrypts the response without
 // logging sensitive request payloads (CWE-312).
 func (c *Client) sendRawPacketLocked(msgID uint16, payload []byte) ([]byte, *Header, error) {
+	return c.sendRawPacketWithPayloadTimeoutLocked(msgID, payload, 0)
+}
+
+func (c *Client) sendRawPacketWithPayloadTimeoutLocked(msgID uint16, payload []byte, timeoutOverride time.Duration) ([]byte, *Header, error) {
 	channel := byte(0)
 	actualPayload := payload
 
@@ -1193,7 +1211,7 @@ func (c *Client) sendRawPacketLocked(msgID uint16, payload []byte) ([]byte, *Hea
 		channel = 0x01
 	}
 
-	cleanPayload, respHdr, err := c.sendRawPacketWithHeaderLocked(msgID, channel, 0, c.sessionID, actualPayload)
+	cleanPayload, respHdr, err := c.sendRawPacketWithTimeoutLocked(msgID, channel, 0, c.sessionID, actualPayload, timeoutOverride)
 	if err != nil {
 		return nil, respHdr, err
 	}
@@ -1230,6 +1248,18 @@ func (c *Client) SendPacket(msgID uint16, data []byte) ([]byte, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.sendPacketLocked(msgID, data)
+}
+
+// SendPacketWithTimeout sends a Sofia message with an explicit response timeout.
+func (c *Client) SendPacketWithTimeout(msgID uint16, data []byte, timeout time.Duration) ([]byte, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	logger.Trace("Xiongmai", "-> Sofia MsgID: %d (0x%04X), Seq: %d, Data: %s", msgID, msgID, c.sequence+1, string(data))
+	cleanPayload, respHdr, err := c.sendRawPacketWithPayloadTimeoutLocked(msgID, data, timeout)
+	if err == nil && respHdr != nil {
+		logger.Trace("Xiongmai", "<- Sofia MsgID: %d (0x%04X), Seq: %d, Data: %s", respHdr.MsgID, respHdr.MsgID, respHdr.Sequence, string(cleanPayload))
+	}
+	return cleanPayload, err
 }
 
 // EncryptSessionPayload encrypts plaintext JSON using AES-128-CBC with the session's
@@ -1304,18 +1334,32 @@ func (c *Client) SetTime(t time.Time) error {
 	return nil
 }
 
-// Close gracefully logs out and closes the connection.
-func (c *Client) Close() error {
-	c.mu.Lock()
-	c.closed.Store(true)
+func (c *Client) getCloseChan() chan struct{} {
+	c.closeMu.Lock()
+	ch := c.closeChan
+	c.closeMu.Unlock()
+	return ch
+}
+
+func (c *Client) signalCloseChan() {
+	c.closeMu.Lock()
 	if c.closeChan != nil {
 		select {
 		case <-c.closeChan:
-			// already closed
 		default:
 			close(c.closeChan)
 		}
 	}
+	c.closeMu.Unlock()
+}
+
+// Close gracefully logs out and closes the connection.
+func (c *Client) Close() error {
+	c.closed.Store(true)
+	// Wake any in-flight SendPacket waiting on a response BEFORE acquiring c.mu so Close() never stalls 10-25s.
+	c.signalCloseChan()
+
+	c.mu.Lock()
 
 	var demux *controlDemux
 	var closeErr error

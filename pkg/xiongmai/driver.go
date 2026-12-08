@@ -550,13 +550,13 @@ func (d *Driver) ReconnectSession() error {
 	defer d.mu.Unlock()
 	if d.client != nil {
 		logger.Info("Xiongmai Driver", "🔄 Manual session reconnect requested via MQTT / API")
-		if d.sofiaStream != nil {
-			_ = d.sofiaStream.Stop()
-		}
 		if d.talk != nil {
 			d.talk.Reset()
 		}
 		_ = d.client.Close()
+		if d.sofiaStream != nil {
+			_ = d.sofiaStream.Stop()
+		}
 		d.wakeSofiaLoop()
 		return nil
 	}

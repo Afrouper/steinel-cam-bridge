@@ -649,7 +649,7 @@ func (s *SofiaStream) sendMonitorStop() {
 	}
 	if stopPayload, err := json.Marshal(stopReq); err == nil {
 		logger.Debug("Xiongmai Stream", "⏹️ Sending OPMonitor Stop on control socket...")
-		_, _ = s.client.SendPacket(MsgMonitorStartReq, stopPayload)
+		_, _ = s.client.SendPacketWithTimeout(MsgMonitorStartReq, stopPayload, 2*time.Second)
 	}
 }
 

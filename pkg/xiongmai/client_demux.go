@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	maxControlPayloadBytes    = 65535
+	maxControlPayloadBytes    = 1024 * 1024
 	controlPayloadReadTimeout = 10 * time.Second
 	controlCloseWaitTimeout   = 500 * time.Millisecond
 )
@@ -372,7 +372,7 @@ func (c *Client) waitForTelemetrySinceLocked(beforeSeq uint64, notifyCh chan str
 		return c.telemetrySeq.Load() > beforeSeq
 	case <-demuxDone:
 		return c.telemetrySeq.Load() > beforeSeq
-	case <-c.closeChan:
+	case <-c.getCloseChan():
 		return c.telemetrySeq.Load() > beforeSeq
 	case <-timer.C:
 		return c.telemetrySeq.Load() > beforeSeq
