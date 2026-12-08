@@ -2,6 +2,27 @@
 
 Alle wichtigen Änderungen für das **Steinel CAM Bridge Beta** Add-on werden hier dokumentiert.
 
+## 1.6.0
+
+> **Hinweis:** Stable-Release **1.6.0** — fasst alle Neuerungen der Betas (`1.6.0-beta.1` bis `1.6.0-beta.6`) zusammen.
+
+### 🚀 Highlights & Neuerungen
+
+- **Xiongmai L 620 / XLED CAM 1 (H.265, Recovery, OPTalk & Einstellungen)** (*@szoux*):
+  - **H.265 (HEVC) End-to-End**: Automatische I-Frame-Erkennung, dynamische RTSP-/ONVIF-Umschaltung, `pkg/h265x`-Pipeline mit Sofortstart/GOP-Pufferung sowie HEVC- & Standard-AAC-Muxing für SD-Aufnahmen (`?audio=0` Opt-out).
+  - **Stabilität & Steuerung**: Sofia-Stream-Recovery mit `OPMonitor Stop`, entkoppelter `controlDemux`-Hintergrund-Reader, isolierter RTSP-Rückkanal mit Zwei-Socket-`OPTalk`, synchronisierte MCU-Leuchtenbefehle und angebundene Home-Assistant-Einstellungen/Diagnosen.
+- **L 625 CAM SC (Freeze-Schutz, Einstellungen & RTSP-Kontinuität)** (*@Grossmeister-T*):
+  - **Freeze-Schutz**: `get_device_info` wird nur noch einmal pro Session abgefragt (`device_info_interval_minutes`, Standard: `0`).
+  - **Stream-Kontinuität & Optionen**: Durchgehender RTSP-Stream über Session-Wechsel hinweg (`hold_last_frame_seconds`, `instant_start`), automatische Auflösungsprüfung und `audio_codec: none`.
+  - **Home Assistant & Diagnose**: Neue Entitäten (Zeitstempel, Lautstärke, Erkennung, Erkennungsrahmen, Personenerkennung, SD-Aufnahme, Licht bei Bildänderung, WLAN/SD/Firmware-Sensoren, `switch.lowlight_switch`, Updates & Neustart) sowie optionaler Diagnose-Endpunkt `POST /api/debug/command` (`debug_api`).
+- **Live-Snapshots, Multi-Kamera-API & Stabilitäts-Härtung** (*@Afrouper*):
+  - Echte Live-Keyframe-Snapshots für ONVIF `SnapshotUri`, pfadbasierte Kamera-REST-Routen (`/api/cameras/<pfad>/...`) inkl. angepasster MQTT-URLs sowie umfassende Concurrency-, Deadlock- und Sicherheits-Härtung.
+- **Abhängigkeiten** (*@dependabot[bot]*): Updates für `pion/dtls/v3`, `pion/webrtc/v4`, `paho.mqtt.golang` und `golang.org/x/time`.
+
+### 🙏 Danke an alle Mitwirkenden
+
+Vielen herzlichen Dank an **@szoux**, **@Grossmeister-T**, **@Afrouper** und **@dependabot[bot]** für die vielen Verbesserungen, Fixes und Tests in diesem Release!
+
 ## 1.6.0-beta.6
 
 > **Hinweis:** Dieses Release fasst alle Neuerungen der Version 1.6.0 (Beta.1 bis Beta.6) zusammen.
