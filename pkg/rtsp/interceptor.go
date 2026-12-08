@@ -337,6 +337,8 @@ func (c *interceptingConn) Read(p []byte) (int, error) {
 
 				if isBC, targetStream, targetSess := c.targetBackchannel(channel); isBC {
 					// Intercepted Backchannel RTP packet (e.g. from Apple HomeKit / Scrypted OnvifIntercom).
+					// Always consume frames on the negotiated backchannel channel, even if malformed,
+					// so gortsplib never treats corrupt backchannel data as RTSP signaling.
 					if payloadOwned {
 						pkt := &rtp.Packet{}
 						if err := pkt.Unmarshal(payload); err == nil {
@@ -345,7 +347,6 @@ func (c *interceptingConn) Read(p []byte) (int, error) {
 							} else {
 								c.server.handleBackchannelPacket(c.server.backchannelMedia, pkt, "TCP/Interleaved", targetSess)
 							}
-							continue
 						}
 					} else {
 						var pkt rtp.Packet
@@ -355,9 +356,9 @@ func (c *interceptingConn) Read(p []byte) (int, error) {
 							} else {
 								c.server.handleBackchannelPacket(c.server.backchannelMedia, pkt.Clone(), "TCP/Interleaved", targetSess)
 							}
-							continue // Consume frame, do not pass to gortsplib
 						}
 					}
+					continue // Consume frame, do not pass to gortsplib
 				}
 
 				// Pass non-backchannel interleaved frame (e.g. RTCP RR or ANNOUNCE media) to gortsplib.

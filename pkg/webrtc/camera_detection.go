@@ -131,9 +131,9 @@ func (b *Bridge) SetAIPersonSensitivity(level int) error {
 	if err := b.sendJSONCmd("set_detect_data", map[string]interface{}{"action": "ai_person", "ai_person": level}); err != nil {
 		return err
 	}
-	status := b.eventBus.GetStatus()
-	status.AIPerson = level
-	b.eventBus.UpdateStatus(status)
+	b.eventBus.UpdateStatusFunc(func(status *events.DeviceStatus) {
+		status.AIPerson = level
+	})
 	b.refreshDetectionSoon()
 	return nil
 }
@@ -147,9 +147,9 @@ func (b *Bridge) SetRecordMode(mode int) error {
 	if err := b.sendJSONCmd("set_record_setting", info); err != nil {
 		return err
 	}
-	status := b.eventBus.GetStatus()
-	status.RecordMode = mode
-	b.eventBus.UpdateStatus(status)
+	b.eventBus.UpdateStatusFunc(func(status *events.DeviceStatus) {
+		status.RecordMode = mode
+	})
 	b.refreshDetectionSoon()
 	return nil
 }

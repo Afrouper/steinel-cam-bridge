@@ -315,7 +315,13 @@ func (h *MediaHandler) resolveChannelForTokens(profileToken, configToken, rawXML
 		return nil
 	}
 
-	// Pass 1: exact token match avoids prefix collisions like "cam" vs "cam2".
+	// Pass 1: exact token match avoids prefix collisions like "cam" vs "cam2"
+	// and ensures primary legacy tokens ("Profile_Main", "VideoEncoderConfig_Main")
+	// always route to channels[0] even if another camera has path "main" or "sub".
+	if profileToken == "Profile_Main" || profileToken == "Profile_Sub" ||
+		configToken == "VideoEncoderConfig_Main" || configToken == "VideoEncoderConfig_Sub" {
+		return &channels[0]
+	}
 	for i := range channels {
 		ch := &channels[i]
 		isExactProfile := profileToken != "" &&
@@ -637,7 +643,7 @@ func (h *MediaHandler) getVideoEncoderConfigurationOptions(reqXML string) string
 </trt:GetVideoEncoderConfigurationOptionsResponse>`, NS_TRT, NS_TT, commonRangesXML, h265Block)
 }
 
-var xmlWidthTagRe = regexp.MustCompile(`<(?:\w+:)?Width>\s*(\d+)\s*</(?:\w+:)?Width>`)
+var xmlWidthTagRe = regexp.MustCompile(`<(?:[a-zA-Z0-9_\-]+:)?Width>\s*(\d+)\s*</(?:[a-zA-Z0-9_\-]+:)?Width>`)
 
 func (h *MediaHandler) setVideoEncoderConfiguration(reqXML string) string {
 	targetRes := "1080p"
@@ -667,18 +673,18 @@ func (h *MediaHandler) setVideoEncoderConfiguration(reqXML string) string {
 			_ = targetCh.ChangeResFunc(targetRes)
 		}
 		if targetCh.EventBus != nil {
-			st := targetCh.EventBus.GetStatus()
-			st.Resolution = targetRes
-			targetCh.EventBus.UpdateStatus(st)
+			targetCh.EventBus.UpdateStatusFunc(func(st *events.DeviceStatus) {
+				st.Resolution = targetRes
+			})
 		}
 	} else {
 		if h.changeResFunc != nil {
 			_ = h.changeResFunc(targetRes)
 		}
 		if h.eventBus != nil {
-			st := h.eventBus.GetStatus()
-			st.Resolution = targetRes
-			h.eventBus.UpdateStatus(st)
+			h.eventBus.UpdateStatusFunc(func(st *events.DeviceStatus) {
+				st.Resolution = targetRes
+			})
 		}
 	}
 

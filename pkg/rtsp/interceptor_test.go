@@ -516,3 +516,28 @@ func TestScryptedOnvifIntercom_UDP461FallbackToTCPChannel0(t *testing.T) {
 		return st.activeTalkSession == nil
 	}, time.Second, 10*time.Millisecond, "TEARDOWN must release activeTalkSession lock")
 }
+
+func TestInterceptingConn_DropsMalformedExplicitBackchannelPacket(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer func() { _ = c1.Close() }()
+	defer func() { _ = c2.Close() }()
+
+	srv, err := NewServer(0, "steinel", "aac", "", "")
+	require.NoError(t, err)
+
+	ic := newInterceptingConn(c1, srv)
+	ic.recordTrackSetup([]string{"RTP/AVP/TCP;unicast;interleaved=4-5"}, true)
+
+	go func() {
+		// Malformed 2-byte RTP payload on negotiated backchannel channel 4, followed by a valid RTSP OPTIONS line.
+		_, _ = c2.Write([]byte{'$', 4, 0, 2, 0x00, 0x00})
+		_, _ = c2.Write([]byte("OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n"))
+	}()
+
+	_ = ic.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 128)
+	n, err := ic.Read(buf)
+	require.NoError(t, err)
+	got := string(buf[:n])
+	assert.True(t, strings.HasPrefix(got, "OPTIONS * RTSP/1.0"), "malformed backchannel frame must be consumed instead of passed to gortsplib, got %q", got)
+}

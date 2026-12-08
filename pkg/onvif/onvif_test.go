@@ -1292,3 +1292,26 @@ func TestMediaHandler_ScryptedAutoconfigureAndOSDs(t *testing.T) {
 	_, err = mhNoAudio.Handle("GetAudioEncoderConfiguration", `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><GetAudioEncoderConfiguration xmlns="http://www.onvif.org/ver10/media/wsdl"><ConfigurationToken>AudioEncoderConfig_1</ConfigurationToken></GetAudioEncoderConfiguration></s:Body></s:Envelope>`, "127.0.0.1:8000")
 	is.Error(err, "GetAudioEncoderConfiguration must fail when audio_codec is none")
 }
+
+func TestResolveChannelForTokens_PrimaryTokensDoNotCollideWithCamera2MainPath(t *testing.T) {
+	mh := NewMediaHandler(8554, "front", "aac", 8000, nil, events.NewBus())
+	mh.SetChannels([]CameraChannel{
+		{Index: 1, Name: "Front", Path: "front", Resolution: "1080p", EventBus: events.NewBus()},
+		{Index: 2, Name: "MainGate", Path: "Main", Resolution: "720p", EventBus: events.NewBus()},
+	})
+
+	ch := mh.resolveChannelForTokens("", "VideoEncoderConfig_Main", "")
+	require.NotNil(t, ch)
+	assert.Equal(t, 1, ch.Index)
+	assert.Equal(t, "front", ch.Path)
+
+	chSub := mh.resolveChannelForTokens("Profile_Sub", "", "")
+	require.NotNil(t, chSub)
+	assert.Equal(t, 1, chSub.Index)
+	assert.Equal(t, "front", chSub.Path)
+
+	ch2 := mh.resolveChannelForTokens("", "VideoEncoderConfig_Main_Main", "")
+	require.NotNil(t, ch2)
+	assert.Equal(t, 2, ch2.Index)
+	assert.Equal(t, "Main", ch2.Path)
+}

@@ -12,6 +12,7 @@ import (
 	"github.com/bluenviron/gortsplib/v4/pkg/liberrors"
 	"github.com/pion/rtp"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestServerStartClose(t *testing.T) {
@@ -106,16 +107,16 @@ func TestClientConnectSetupPlay(t *testing.T) {
 	assert.NoError(t, err)
 
 	err = c.Start(u.Scheme, u.Host)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	defer c.Close()
 
 	desc, _, err := c.Describe(u)
-	assert.NoError(t, err)
-	assert.NotNil(t, desc)
+	require.NoError(t, err)
+	require.NotNil(t, desc)
 
 	// Setup media
 	err = c.SetupAll(desc.BaseURL, desc.Medias)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	// Play stream
 	_, err = c.Play(nil)
